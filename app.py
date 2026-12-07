@@ -20,10 +20,11 @@ from rag_engine import (
 st.set_page_config(
     page_title="Atelier Study — Hybrid RAG Studio",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-st.markdown("""
+st.markdown(
+    """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 
@@ -161,7 +162,9 @@ header[data-testid="stHeader"] {
     margin: 0.2rem 0.25rem 0.2rem 0;
 }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 defaults = {
     "quiz_data": [],
@@ -201,7 +204,6 @@ if st.session_state.active_thread_id not in st.session_state.chat_threads:
 def start_new_chat():
     """Creates a new conversation thread while keeping existing threads in history."""
     current = st.session_state.chat_threads[st.session_state.active_thread_id]
-    # Reuse current thread if it is already empty
     if not current["messages"]:
         return
     new_thread = _create_thread_dict("New Chat")
@@ -265,7 +267,9 @@ def process_uploaded_pdfs(files):
             if res["status"] == "duplicate":
                 st.toast(f"Skipped duplicate: {uploaded_file.name}")
             else:
-                st.toast(f"Indexed {uploaded_file.name} ({res['chunks']} chunks in {res['latency_ms']} ms)")
+                st.toast(
+                    f"Indexed {uploaded_file.name} ({res['chunks']} chunks in {res['latency_ms']} ms)"
+                )
         st.session_state.uploader_key += 1
         st.rerun()
 
@@ -293,7 +297,6 @@ with st.sidebar:
     st.markdown("### Atelier Study")
     st.caption("Hybrid RAG (BM25 + ONNX MiniLM) with RRF · Private Session")
 
-    # --- CHAT HISTORY & NEW CHAT IN SIDEBAR ---
     st.markdown('<div class="section-label">Conversations</div>', unsafe_allow_html=True)
     if st.button("+ New Chat", key="sidebar_new_chat", use_container_width=True, type="primary"):
         start_new_chat()
@@ -302,7 +305,7 @@ with st.sidebar:
     thread_ids_newest_first = list(reversed(list(st.session_state.chat_threads.keys())))
     for tid in thread_ids_newest_first:
         t_obj = st.session_state.chat_threads[tid]
-        is_current = (tid == st.session_state.active_thread_id)
+        is_current = tid == st.session_state.active_thread_id
         label = f"{'● ' if is_current else ''}{t_obj['title']} ({t_obj['created_at']})"
         t_col1, t_col2 = st.columns([5, 1])
         with t_col1:
@@ -321,7 +324,7 @@ with st.sidebar:
         type=["pdf"],
         accept_multiple_files=True,
         label_visibility="collapsed",
-        key=f"pdf_uploader_{st.session_state.uploader_key}"
+        key=f"pdf_uploader_{st.session_state.uploader_key}",
     )
 
     if uploaded_files and st.button("Index Selected PDFs", use_container_width=True, type="primary"):
@@ -339,11 +342,457 @@ with st.sidebar:
     selected_file = st.selectbox("Filter context", scope_options, label_visibility="collapsed")
 
     st.markdown('<div class="section-label">Response Depth</div>', unsafe_allow_html=True)
-    depth = st.segmented_control(
-        "Depth",
-        ["Concise", "Balanced", "Deep Dive"],
-        default="Balanced",
-        label_visibility="collapsed"
-    ) or "Balanced"
+    depth = (
+        st.segmented_control(
+            "Depth",
+            ["Concise", "Balanced", "Deep Dive"],
+            default="Balanced",
+            label_visibility="collapsed",
+        )
+        or "Balanced"
+    )
 
-  st.markdown('<div class="section-label">Workspace</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-label">Workspace</div>', unsafe_allow_html=True)
+    if active_messages:
+        report_lines = [
+            f"# {active_thread['title']}\nExported {datetime.now().strftime('%B %d, %Y at %H:%M')}\n",
+            "---\n",
+        ]
+        for msg in active_messages:
+            role_label = "Question" if msg["role"] == "user" else "Notes"
+            report_lines.append(f"### {role_label}\n{msg['content']}\n")
+
+        st.download_button(
+            label="Export Current Chat (.md)",
+            data="\n".join(report_lines),
+            file_name="study_notes.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Clear Chat", use_container_width=True):
+            active_thread["messages"] = []
+            active_thread["title"] = "New Chat"
+            st.rerun()
+    with c2:
+        if indexed_files and st.button("Reset Library", use_container_width=True):
+            reset_entire_library()
+
+# --- HEADER ---
+total_docs = len(indexed_files)
+total_passages = sum(v["chunks"] for v in indexed_files.values())
+
+st.markdown('<div class="workspace-title">Course Notebook</div>', unsafe_allow_html=True)
+st.markdown(
+    f'<div class="workspace-subtitle">Scope: {selected_file} &nbsp;·&nbsp; '
+    f'{total_docs} document(s) &nbsp;·&nbsp; {total_passages} indexed passages &nbsp;·&nbsp; Hybrid RRF</div>',
+    unsafe_allow_html=True,
+)
+
+# --- INLINE UPLOAD BAR (VISIBLE ON MOBILE & ALL VIEWPORTS) ---
+with st.expander("Upload & Manage Study PDFs", expanded=(total_docs == 0)):
+    inline_files = st.file_uploader(
+        "Upload PDF lecture notes or textbooks",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key=f"inline_pdf_uploader_{st.session_state.uploader_key}",
+    )
+    u_col1, u_col2 = st.columns([3, 1])
+    with u_col1:
+        if inline_files and st.button(
+            "Index Uploaded PDFs",
+            key="inline_index_btn",
+            use_container_width=True,
+            type="primary",
+        ):
+            process_uploaded_pdfs(inline_files)
+    with u_col2:
+        if indexed_files and st.button(
+            "Reset Library",
+            key="inline_reset_btn",
+            use_container_width=True,
+        ):
+            reset_entire_library()
+
+    if indexed_files:
+        pills_html = "".join(
+            f'<span class="doc-pill">{name} ({info["pages"]}p)</span>'
+            for name, info in indexed_files.items()
+        )
+        st.markdown(pills_html, unsafe_allow_html=True)
+
+tab_chat, tab_plan, tab_feynman, tab_quiz, tab_cards, tab_eval = st.tabs(
+    [
+        "Dialogue",
+        "Study Plan",
+        "Feynman Check",
+        "Self-Assessment",
+        "Flashcards",
+        "System & Eval",
+    ]
+)
+
+# --- TAB 1: DIALOGUE ---
+with tab_chat:
+    h_col1, h_col2 = st.columns([3.2, 1.3])
+    with h_col1:
+        ordered_ids = list(reversed(list(st.session_state.chat_threads.keys())))
+        current_idx = ordered_ids.index(st.session_state.active_thread_id)
+        chosen_tid = st.selectbox(
+            "Chat History",
+            options=ordered_ids,
+            index=current_idx,
+            format_func=lambda tid: (
+                f"{st.session_state.chat_threads[tid]['title']} "
+                f"({len(st.session_state.chat_threads[tid]['messages']) // 2} Q&A · "
+                f"{st.session_state.chat_threads[tid]['created_at']})"
+            ),
+            label_visibility="collapsed",
+            key="dialogue_thread_selector",
+        )
+        if chosen_tid != st.session_state.active_thread_id:
+            switch_chat_thread(chosen_tid)
+            st.rerun()
+    with h_col2:
+        if st.button("+ New Chat", key="dialogue_new_chat_btn", use_container_width=True):
+            start_new_chat()
+            st.rerun()
+
+    if indexed_files and not active_messages:
+        st.markdown('<div class="section-label">Suggested Starting Points</div>', unsafe_allow_html=True)
+        q_cols = st.columns(3)
+        quick_prompts = [
+            "Outline the core themes and structure of these notes.",
+            "Extract key definitions, formulas, and rules.",
+            "Break down the most complex topic step by step.",
+        ]
+        for idx, qp in enumerate(quick_prompts):
+            if q_cols[idx].button(qp, use_container_width=True):
+                st.session_state.pending_prompt = qp
+                st.rerun()
+
+    for msg in active_messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if "sources" in msg and msg["sources"]:
+                with st.expander("Source passages"):
+                    for i, doc in enumerate(msg["sources"], 1):
+                        src = doc.metadata.get("source_file", "Document")
+                        pg = doc.metadata.get("page", 0) + 1
+                        st.caption(f"{i}. {src} — Page {pg}")
+                        st.markdown(f"> {doc.page_content}")
+
+    user_input = st.chat_input("Ask a question or request an explanation...")
+    active_prompt = st.session_state.pop("pending_prompt", None) or user_input
+
+    if active_prompt:
+        if not indexed_files:
+            st.info("Upload and index a PDF in the box above to begin.")
+        else:
+            if not active_messages:
+                short_title = active_prompt.strip().replace("\n", " ")
+                active_thread["title"] = (
+                    (short_title[:34] + "...") if len(short_title) > 34 else short_title
+                )
+
+            active_messages.append({"role": "user", "content": active_prompt})
+            with st.chat_message("user"):
+                st.markdown(active_prompt)
+
+            with st.chat_message("assistant"):
+                t_gen_start = time.perf_counter()
+                stream, sources, telemetry = call_with_session_db(
+                    stream_question,
+                    active_prompt,
+                    chat_history=active_messages[:-1],
+                    selected_file=selected_file,
+                    depth=depth,
+                )
+                full_answer = st.write_stream(stream)
+                gen_ms = round((time.perf_counter() - t_gen_start) * 1000, 1)
+
+                st.session_state.telemetry_logs.append(
+                    {
+                        "query": active_prompt,
+                        "answer": full_answer,
+                        "sources": sources,
+                        "retrieval_ms": telemetry["retrieval_ms"],
+                        "generation_ms": gen_ms,
+                        "corpus_chunks": telemetry["corpus_chunks"],
+                        "eval": None,
+                    }
+                )
+
+                with st.expander("Source passages"):
+                    for i, doc in enumerate(sources, 1):
+                        src = doc.metadata.get("source_file", "Document")
+                        pg = doc.metadata.get("page", 0) + 1
+                        st.caption(f"{i}. {src} — Page {pg}")
+                        st.markdown(f"> {doc.page_content}")
+
+            active_messages.append(
+                {
+                    "role": "assistant",
+                    "content": full_answer,
+                    "sources": sources,
+                }
+            )
+            st.rerun()
+
+# --- TAB 2: STUDY PLAN ---
+with tab_plan:
+    c_left, c_mid, c_right = st.columns([2.5, 1.2, 1.3])
+    with c_left:
+        st.markdown("#### Study Roadmap & Concept Map")
+        st.caption("Structured schedule and topic dependency graph built from your syllabus.")
+    with c_mid:
+        days = st.selectbox(
+            "Duration",
+            [3, 5, 7, 14],
+            index=2,
+            format_func=lambda d: f"{d} Days",
+            label_visibility="collapsed",
+        )
+    with c_right:
+        if st.button("Build Roadmap", use_container_width=True, type="primary"):
+            if not indexed_files:
+                st.info("Index a PDF first.")
+            else:
+                with st.spinner("Mapping concepts and schedule..."):
+                    st.session_state.roadmap = call_with_session_db(
+                        generate_study_roadmap,
+                        selected_file=selected_file,
+                        days=days,
+                    )
+                    st.rerun()
+
+    roadmap = st.session_state.roadmap
+    if roadmap:
+        st.markdown(f"##### {roadmap.get('title', 'Course Study Plan')}")
+        if roadmap.get("mermaid"):
+            with st.expander("Topic Concept Graph", expanded=True):
+                try:
+                    st.mermaid(roadmap["mermaid"])
+                except Exception:
+                    st.code(roadmap["mermaid"], language="mermaid")
+
+        for item in roadmap.get("schedule", []):
+            tasks_md = "\n".join(f"- {t}" for t in item.get("tasks", []))
+            st.markdown(
+                f"""
+            <div class="roadmap-card">
+                <strong>{item.get('day', '')} — {item.get('focus', '')}</strong>
+            </div>
+            """,
+                unsafe_allow_html=True,
+            )
+            st.markdown(tasks_md)
+
+# --- TAB 3: FEYNMAN CHECK ---
+with tab_feynman:
+    st.markdown("#### Feynman Understanding Check")
+    st.caption(
+        "Explain a concept from your notes in plain language. The tutor grades accuracy and fills in what you missed."
+    )
+
+    f_topic = st.text_input(
+        "Concept or topic name",
+        placeholder="e.g., Unit 2 Core Principles or Gradient Descent",
+    )
+    f_attempt = st.text_area(
+        "Your explanation in your own words",
+        height=140,
+        placeholder="Write how you would teach this topic to someone else...",
+    )
+
+    if st.button("Evaluate My Explanation", type="primary"):
+        if not indexed_files:
+            st.info("Index a PDF first.")
+        elif not f_topic.strip() or not f_attempt.strip():
+            st.warning("Enter both a topic name and your explanation.")
+        else:
+            with st.spinner("Comparing your explanation against your notes..."):
+                st.session_state.feynman_result = call_with_session_db(
+                    evaluate_feynman_explanation,
+                    f_topic,
+                    f_attempt,
+                    selected_file=selected_file,
+                )
+                st.rerun()
+
+    res = st.session_state.feynman_result
+    if res:
+        st.divider()
+        st.metric("Mastery Score", f"{res.get('score', 0)} / 100")
+        col_s, col_g = st.columns(2)
+        with col_s:
+            st.markdown("**What You Nailed**")
+            for s in res.get("strengths", []):
+                st.success(s)
+        with col_g:
+            st.markdown("**Missing or Imprecise Details**")
+            for g in res.get("gaps", []):
+                st.warning(g)
+        st.markdown("**Refined Model Explanation**")
+        st.info(res.get("refined_explanation", ""))
+
+# --- TAB 4: SELF-ASSESSMENT ---
+with tab_quiz:
+    col_head, col_diff, col_btn = st.columns([2.4, 1.3, 1.3])
+    with col_head:
+        st.markdown("#### Practice Questions")
+        st.caption("Generated directly from your indexed course materials.")
+    with col_diff:
+        difficulty = st.selectbox(
+            "Difficulty",
+            ["Easy", "Medium", "Hard"],
+            index=1,
+            label_visibility="collapsed",
+        )
+    with col_btn:
+        if st.button("New Question Set", use_container_width=True):
+            if not indexed_files:
+                st.info("Index a PDF first.")
+            else:
+                with st.spinner("Drafting questions..."):
+                    st.session_state.quiz_data = call_with_session_db(
+                        generate_study_deck,
+                        "quiz",
+                        selected_file=selected_file,
+                        difficulty=difficulty,
+                    )
+                    st.session_state.quiz_submitted = False
+                    st.rerun()
+
+    if st.session_state.quiz_data:
+        with st.form("quiz_form"):
+            for i, item in enumerate(st.session_state.quiz_data):
+                st.markdown(f"**{i+1}. {item['question']}**")
+                st.radio(
+                    f"Question {i+1}",
+                    item["options"],
+                    index=None,
+                    key=f"quiz_q_{i}",
+                    label_visibility="collapsed",
+                )
+                if i < len(st.session_state.quiz_data) - 1:
+                    st.divider()
+
+            if st.form_submit_button("Check Answers", type="primary"):
+                st.session_state.quiz_submitted = True
+
+        if st.session_state.quiz_submitted:
+            score = 0
+            st.divider()
+            for i, item in enumerate(st.session_state.quiz_data):
+                chosen = st.session_state.get(f"quiz_q_{i}")
+                if chosen == item["answer"]:
+                    score += 1
+                    st.success(f"**{i+1}. Correct** — {item['explanation']}")
+                else:
+                    st.error(
+                        f"**{i+1}. Correct answer: {item['answer']}** — {item['explanation']}"
+                    )
+            st.metric("Score", f"{score} / {len(st.session_state.quiz_data)}")
+
+# --- TAB 5: FLASHCARDS ---
+with tab_cards:
+    col_head, col_btn = st.columns([3, 1])
+    with col_head:
+        st.markdown("#### Concept Cards")
+        st.caption("Active recall deck built from key terms and definitions.")
+    with col_btn:
+        if st.button("Build Deck", use_container_width=True):
+            if not indexed_files:
+                st.info("Index a PDF first.")
+            else:
+                with st.spinner("Creating deck..."):
+                    st.session_state.flashcards = call_with_session_db(
+                        generate_study_deck,
+                        "flashcards",
+                        selected_file=selected_file,
+                    )
+                    st.session_state.card_index = 0
+                    st.session_state.show_back = False
+                    st.rerun()
+
+    cards = st.session_state.flashcards
+    if cards:
+        idx = st.session_state.card_index
+        card = cards[idx]
+        side_label = "Definition / Answer" if st.session_state.show_back else "Concept / Prompt"
+        card_text = card["back"] if st.session_state.show_back else card["front"]
+
+        st.markdown(
+            f"""
+        <div class="flashcard-surface">
+            <div class="flashcard-tag">Card {idx + 1} of {len(cards)} &nbsp;·&nbsp; {side_label}</div>
+            <div class="flashcard-body">{card_text}</div>
+        </div>
+        """,
+            unsafe_allow_html=True,
+        )
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            if st.button("Previous", disabled=(idx == 0), use_container_width=True):
+                st.session_state.card_index -= 1
+                st.session_state.show_back = False
+                st.rerun()
+        with c2:
+            if st.button("Flip Card", use_container_width=True, type="primary"):
+                st.session_state.show_back = not st.session_state.show_back
+                st.rerun()
+        with c3:
+            if st.button("Next", disabled=(idx == len(cards) - 1), use_container_width=True):
+                st.session_state.card_index += 1
+                st.session_state.show_back = False
+                st.rerun()
+
+# --- TAB 6: SYSTEM TELEMETRY & RAG EVALUATION ---
+with tab_eval:
+    st.markdown("#### Pipeline Observability & Faithfulness Audit")
+    st.caption("Live latency metrics and LLM-as-a-Judge groundedness verification.")
+
+    logs = st.session_state.telemetry_logs
+    if not logs:
+        st.info(
+            "Ask at least one question in the Dialogue tab to populate live retrieval and generation metrics."
+        )
+    else:
+        avg_ret = round(sum(x["retrieval_ms"] for x in logs) / len(logs), 1)
+        avg_gen = round(sum(x["generation_ms"] for x in logs) / len(logs), 1)
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Queries Executed", len(logs))
+        m2.metric("Avg Hybrid Retrieval", f"{avg_ret} ms")
+        m3.metric("Avg End-to-End LLM", f"{avg_gen} ms")
+        m4.metric("Indexed Chunks", total_passages)
+
+        st.divider()
+        for idx, entry in enumerate(reversed(logs)):
+            real_idx = len(logs) - 1 - idx
+            with st.container(border=True):
+                st.markdown(f"**Query:** {entry['query']}")
+                st.caption(
+                    f"Hybrid RRF Retrieval: `{entry['retrieval_ms']} ms` · Total Response: `{entry['generation_ms']} ms`"
+                )
+
+                if entry["eval"] is None:
+                    if st.button("Run Faithfulness Audit (LLM-as-a-Judge)", key=f"eval_btn_{real_idx}"):
+                        with st.spinner("Auditing claims against retrieved passages..."):
+                            st.session_state.telemetry_logs[real_idx]["eval"] = call_with_session_db(
+                                evaluate_faithfulness,
+                                entry["query"],
+                                entry["answer"],
+                                entry["sources"],
+                            )
+                            st.rerun()
+                else:
+                    ev = entry["eval"]
+                    st.success(
+                        f"**Groundedness Score: {ev['faithfulness_score']}/5** · "
+                        f"Unsupported Claims: **{ev['unsupported_claims']}** — {ev['verdict']}"
+                    )

@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import shutil
 import hashlib
 import threading
 from pathlib import Path
@@ -19,10 +20,13 @@ from rank_bm25 import BM25Okapi
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 
 DB_DIR = "./chroma_study_db"
-MODEL_NAME = "openai/gpt-oss-120b"
+REASONING_MODEL = "openai/gpt-oss-120b"
+FAST_MODEL = "openai/gpt-oss-20b"
 
 _CACHED_ONNX_EF = None
 _ONNX_LOCK = threading.Lock()
+_CACHED_OCR = None
+_OCR_LOCK = threading.Lock()
 
 
 class LocalMiniLMEmbeddings(Embeddings):
@@ -46,16 +50,46 @@ def get_embeddings():
     return LocalMiniLMEmbeddings()
 
 
-def get_llm(temperature: float = 0.2):
+def _get_ocr_engine():
+    global _CACHED_OCR
+    if _CACHED_OCR is None:
+        with _OCR_LOCK:
+            if _CACHED_OCR is None:
+                from rapidocr_onnxruntime import RapidOCR
+                _CACHED_OCR = RapidOCR()
+    return _CACHED_OCR
+
+
+def get_llm(temperature: float = 0.2, fast: bool = False):
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets or .env!")
     return ChatGroq(
-        model=MODEL_NAME,
+        model=FAST_MODEL if fast else REASONING_MODEL,
         temperature=temperature,
         api_key=api_key,
         max_retries=3,
     )
+
+
+def cleanup_stale_sessions(base_dir: str = DB_DIR, max_age_hours: float = 6.0, exclude_dir: str | None = None):
+    """Deletes abandoned session folders older than max_age_hours to keep cloud storage clean."""
+    base_path = Path(base_dir)
+    if not base_path.exists():
+        return
+    cutoff = time.time() - (max_age_hours * 3600)
+    exclude_resolved = Path(exclude_dir).resolve() if exclude_dir else None
+
+    for child in base_path.iterdir():
+        if not child.is_dir():
+            continue
+        if exclude_resolved and child.resolve() == exclude_resolved:
+            continue
+        try:
+            if child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def _compute_file_hash(file_bytes: bytes) -> str:
@@ -78,13 +112,43 @@ def save_manifest(manifest: dict, db_dir: str = DB_DIR):
     _manifest_path(db_dir).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def ingest_pdf(
-    pdf_path: str,
+def _extract_ocr_from_pdf(pdf_path: str, source_name: str, file_hash: str) -> list[Document]:
+    """Fallback OCR extraction for scanned/image-only PDF pages."""
+    import fitz
+
+    ocr = _get_ocr_engine()
+    docs = []
+    pdf_doc = fitz.open(pdf_path)
+    try:
+        for page_idx in range(len(pdf_doc)):
+            page = pdf_doc[page_idx]
+            pix = page.get_pixmap(dpi=150)
+            img_bytes = pix.tobytes("png")
+            result, _ = ocr(img_bytes)
+            text = "\n".join(line[1] for line in result) if result else ""
+            docs.append(
+                Document(
+                    page_content=text.strip(),
+                    metadata={
+                        "source_file": source_name,
+                        "file_hash": file_hash,
+                        "page": page_idx,
+                        "ocr": True,
+                    },
+                )
+            )
+    finally:
+        pdf_doc.close()
+    return docs
+
+
+def ingest_study_file(
+    file_path: str,
     file_bytes: bytes,
     source_name: str = "notes.pdf",
     db_dir: str = DB_DIR,
 ) -> dict:
-    """Ingests PDF into an isolated session directory with SHA-256 deduplication."""
+    """Ingests PDFs (with automatic OCR fallback for scanned pages) or lecture images (.png/.jpg)."""
     t0 = time.perf_counter()
     file_hash = _compute_file_hash(file_bytes)
     manifest = load_manifest(db_dir=db_dir)
@@ -95,27 +159,64 @@ def ingest_pdf(
             "pages": manifest[file_hash]["pages"],
             "chunks": manifest[file_hash]["chunks"],
             "latency_ms": 0,
+            "ocr_used": manifest[file_hash].get("ocr_used", False),
         }
 
-    loader = PyPDFLoader(pdf_path)
-    docs = loader.load()
+    ext = Path(source_name).suffix.lower()
+    ocr_used = False
 
-    for doc in docs:
-        doc.metadata["source_file"] = source_name
-        doc.metadata["file_hash"] = file_hash
+    if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        ocr = _get_ocr_engine()
+        result, _ = ocr(file_bytes)
+        text = "\n".join(line[1] for line in result) if result else ""
+        docs = [
+            Document(
+                page_content=text.strip(),
+                metadata={
+                    "source_file": source_name,
+                    "file_hash": file_hash,
+                    "page": 0,
+                    "ocr": True,
+                },
+            )
+        ]
+        ocr_used = True
+    else:
+        loader = PyPDFLoader(file_path)
+        docs = loader.load()
+        total_chars = sum(len(d.page_content.strip()) for d in docs)
+
+        # If scanned PDF has virtually no selectable text, run OCR fallback
+        if total_chars < 40:
+            docs = _extract_ocr_from_pdf(file_path, source_name, file_hash)
+            ocr_used = True
+        else:
+            for doc in docs:
+                doc.metadata["source_file"] = source_name
+                doc.metadata["file_hash"] = file_hash
+
+    non_empty_docs = [d for d in docs if d.page_content.strip()]
+    if not non_empty_docs:
+        return {
+            "status": "empty",
+            "pages": len(docs),
+            "chunks": 0,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "ocr_used": ocr_used,
+        }
 
     splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
         chunk_size=512,
         chunk_overlap=64,
-        separators=["\n\n", "\n", ".", " ", ""]
+        separators=["\n\n", "\n", ".", " ", ""],
     )
-    chunks = splitter.split_documents(docs)
+    chunks = splitter.split_documents(non_empty_docs)
 
     Path(db_dir).mkdir(parents=True, exist_ok=True)
     Chroma.from_documents(
         documents=chunks,
         embedding=get_embeddings(),
-        persist_directory=db_dir
+        persist_directory=db_dir,
     )
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -124,6 +225,7 @@ def ingest_pdf(
         "pages": len(docs),
         "chunks": len(chunks),
         "latency_ms": latency_ms,
+        "ocr_used": ocr_used,
     }
     save_manifest(manifest, db_dir=db_dir)
 
@@ -132,6 +234,7 @@ def ingest_pdf(
         "pages": len(docs),
         "chunks": len(chunks),
         "latency_ms": latency_ms,
+        "ocr_used": ocr_used,
     }
 
 
@@ -148,7 +251,7 @@ def hybrid_retrieve(
     t0 = time.perf_counter()
     vectorstore = Chroma(
         persist_directory=db_dir,
-        embedding_function=get_embeddings()
+        embedding_function=get_embeddings(),
     )
 
     search_kwargs = {"k": k * 2}
@@ -166,13 +269,11 @@ def hybrid_retrieve(
     if where_filter:
         search_kwargs["filter"] = where_filter
 
-    # 1. Dense semantic retrieval
     dense_docs = vectorstore.as_retriever(
         search_type="mmr",
-        search_kwargs=search_kwargs
+        search_kwargs=search_kwargs,
     ).invoke(query)
 
-    # 2. Sparse BM25 keyword retrieval over active stored corpus
     raw_collection = vectorstore.get(where=where_filter)
     all_texts = raw_collection.get("documents", [])
     all_metas = raw_collection.get("metadatas", [])
@@ -229,7 +330,7 @@ def stream_question(
     depth: str = "Balanced",
     db_dir: str = DB_DIR,
 ):
-    """Streams a grounded tutor response and returns retrieved chunks + retrieval telemetry."""
+    """Streams a grounded tutor response and routes Concise mode to fast gpt-oss-20b."""
     search_query = question
     if chat_history:
         recent_user_msgs = [m["content"] for m in chat_history if m["role"] == "user"][-1:]
@@ -252,10 +353,14 @@ def stream_question(
     style_rules = {
         "Concise": "Keep the answer brief, scannable, and bullet-pointed (under 150 words).",
         "Balanced": "Give a clear, well-structured explanation with examples and key takeaways.",
-        "Deep Dive": "Provide an exhaustive, academic-level breakdown with step-by-step reasoning, edge cases, and comparisons."
+        "Deep Dive": "Provide an exhaustive, academic-level breakdown with step-by-step reasoning, edge cases, and comparisons.",
     }.get(depth, "Give a clear, well-structured explanation.")
 
-    prompt = ChatPromptTemplate.from_template("""
+    use_fast_model = depth == "Concise"
+    telemetry["model_used"] = FAST_MODEL if use_fast_model else REASONING_MODEL
+
+    prompt = ChatPromptTemplate.from_template(
+        """
     You are an expert AI Study Assistant and tutor. Answer strictly using the provided Course Context.
 - Style requirement: {style}
 - Always cite the exact document name and page number (e.g., [Document.pdf, Page 1]).
@@ -269,21 +374,25 @@ def stream_question(
     {context}
 
     Student Question: {question}
-    """)
+    """
+    )
 
-    chain = prompt | get_llm(temperature=0.2) | StrOutputParser()
-    stream = chain.stream({
-        "style": style_rules,
-        "history": history_text,
-        "context": _format_context(retrieved_docs),
-        "question": question
-    })
+    chain = prompt | get_llm(temperature=0.2, fast=use_fast_model) | StrOutputParser()
+    stream = chain.stream(
+        {
+            "style": style_rules,
+            "history": history_text,
+            "context": _format_context(retrieved_docs),
+            "question": question,
+        }
+    )
     return stream, retrieved_docs, telemetry
 
 
 def evaluate_faithfulness(question: str, answer: str, docs: list) -> dict:
     """LLM-as-a-Judge evaluator scoring groundedness (1-5) and citation accuracy."""
-    prompt = ChatPromptTemplate.from_template("""
+    prompt = ChatPromptTemplate.from_template(
+        """
     Evaluate whether the Answer is strictly supported by the Context without hallucination.
     Return ONLY valid JSON (no markdown fences) with keys:
     "faithfulness_score" (integer 1 to 5, where 5 = 100% grounded in context),
@@ -293,13 +402,16 @@ def evaluate_faithfulness(question: str, answer: str, docs: list) -> dict:
     Question: {question}
     Context: {context}
     Answer: {answer}
-    """)
-    chain = prompt | get_llm(temperature=0.0) | StrOutputParser()
-    raw = chain.invoke({
-        "question": question,
-        "context": _format_context(docs),
-        "answer": answer
-    }).strip()
+    """
+    )
+    chain = prompt | get_llm(temperature=0.0, fast=False) | StrOutputParser()
+    raw = chain.invoke(
+        {
+            "question": question,
+            "context": _format_context(docs),
+            "answer": answer,
+        }
+    ).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     return json.loads(raw)
@@ -336,7 +448,7 @@ def generate_study_deck(
         """
 
     prompt = ChatPromptTemplate.from_template("{instruction}\n\nCourse Context:\n{context}")
-    chain = prompt | get_llm(temperature=0.1) | StrOutputParser()
+    chain = prompt | get_llm(temperature=0.1, fast=True) | StrOutputParser()
     raw = chain.invoke({"instruction": instruction, "context": _format_context(docs)}).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
@@ -364,7 +476,7 @@ def generate_study_roadmap(
     """
 
     prompt = ChatPromptTemplate.from_template("{instruction}\n\nCourse Context:\n{context}")
-    chain = prompt | get_llm(temperature=0.15) | StrOutputParser()
+    chain = prompt | get_llm(temperature=0.15, fast=False) | StrOutputParser()
     raw = chain.invoke({"instruction": instruction, "context": _format_context(docs)}).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
@@ -396,13 +508,15 @@ def evaluate_feynman_explanation(
     prompt = ChatPromptTemplate.from_template(
         "{instruction}\n\nTopic: {topic}\nStudent's Explanation: {student_text}\n\nCourse Context:\n{context}"
     )
-    chain = prompt | get_llm(temperature=0.1) | StrOutputParser()
-    raw = chain.invoke({
-        "instruction": instruction,
-        "topic": topic,
-        "student_text": student_explanation,
-        "context": _format_context(docs)
-    }).strip()
+    chain = prompt | get_llm(temperature=0.1, fast=False) | StrOutputParser()
+    raw = chain.invoke(
+        {
+            "instruction": instruction,
+            "topic": topic,
+            "student_text": student_explanation,
+            "context": _format_context(docs),
+        }
+    ).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     return json.loads(raw)

@@ -1,0 +1,12 @@
+streamlit
+langchain
+langchain-community
+langchain-core
+langchain-text-splitters
+langchain-groq
+langchain-chroma
+chromadb
+pypdf
+tiktoken
+python-dotenv
+rank-bm25

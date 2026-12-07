@@ -200,9 +200,11 @@ def process_uploaded_pdfs(files):
 def reset_entire_library():
     try:
         import chromadb
+        from chromadb.api.client import SharedSystemClient
         client = chromadb.PersistentClient(path=DB_DIR)
         for col in client.list_collections():
             client.delete_collection(col.name)
+        SharedSystemClient.clear_system_cache()
     except Exception:
         pass
     shutil.rmtree(DB_DIR, ignore_errors=True)

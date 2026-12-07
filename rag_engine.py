@@ -5,6 +5,7 @@ import base64
 import shutil
 import hashlib
 import threading
+import urllib.request
 from pathlib import Path
 from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
@@ -24,7 +25,15 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 DB_DIR = "./chroma_study_db"
 REASONING_MODEL = "openai/gpt-oss-120b"
 FAST_MODEL = "openai/gpt-oss-20b"
-VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+
+VISION_MODEL_CANDIDATES = [
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.2-90b-vision-preview",
+    "llama-3.2-11b-vision-preview",
+]
+_RESOLVED_VISION_MODEL = None
+_VISION_LOCK = threading.Lock()
 
 _CACHED_ONNX_EF = None
 _ONNX_LOCK = threading.Lock()
@@ -63,22 +72,70 @@ def get_llm(temperature: float = 0.2, fast: bool = False):
     )
 
 
-def get_vision_llm():
+def resolve_active_vision_model(api_key: str) -> str:
+    """Queries Groq's live /models endpoint for this API key and selects an active vision model."""
+    global _RESOLVED_VISION_MODEL
+    if _RESOLVED_VISION_MODEL:
+        return _RESOLVED_VISION_MODEL
+
+    with _VISION_LOCK:
+        if _RESOLVED_VISION_MODEL:
+            return _RESOLVED_VISION_MODEL
+
+        try:
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/models",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "atelier-study",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+
+            available_ids = [
+                m["id"] for m in payload.get("data", []) if m.get("active", True)
+            ]
+
+            for candidate in VISION_MODEL_CANDIDATES:
+                if candidate in available_ids:
+                    _RESOLVED_VISION_MODEL = candidate
+                    return candidate
+
+            for mid in available_ids:
+                low = mid.lower()
+                if any(k in low for k in ("llama-4", "vision", "multimodal", "vl")):
+                    _RESOLVED_VISION_MODEL = mid
+                    return mid
+        except Exception:
+            pass
+
+    return VISION_MODEL_CANDIDATES[0]
+
+
+def get_vision_llm(model_id: str | None = None):
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets or .env!")
+    chosen = model_id or resolve_active_vision_model(api_key)
     return ChatGroq(
-        model=VISION_MODEL,
+        model=chosen,
         temperature=0.15,
         api_key=api_key,
-        max_retries=3,
+        max_retries=2,
     )
 
 
-def analyze_image_bytes(image_bytes: bytes, mime_type: str = "image/png", context_hint: str = "") -> str:
-    """Uses Groq Vision (Llama 4 Scout) to deeply explain objects, diagrams, charts, equations, and scenes."""
+def analyze_image_bytes(
+    image_bytes: bytes, mime_type: str = "image/png", context_hint: str = ""
+) -> str:
+    """Uses Groq Vision to deeply explain objects, diagrams, charts, equations, and scenes."""
+    global _RESOLVED_VISION_MODEL
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets or .env!")
+
     b64 = base64.b64encode(image_bytes).decode("utf-8")
-    vision_llm = get_vision_llm()
 
     prompt_text = (
         "You are an expert visual tutor examining an uploaded picture (diagram, chart, schematic, slide, "
@@ -97,11 +154,34 @@ def analyze_image_bytes(image_bytes: bytes, mime_type: str = "image/png", contex
             {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
         ]
     )
-    response = vision_llm.invoke([message])
-    return response.content.strip()
+
+    primary = resolve_active_vision_model(api_key)
+    candidates = [primary] + [m for m in VISION_MODEL_CANDIDATES if m != primary]
+    last_err = None
+
+    for model_id in candidates:
+        try:
+            response = get_vision_llm(model_id=model_id).invoke([message])
+            _RESOLVED_VISION_MODEL = model_id
+            return response.content.strip()
+        except Exception as exc:
+            last_err = exc
+            err_str = str(exc).lower()
+            if any(
+                token in err_str
+                for token in ("not_found", "404", "decommissioned", "does not exist")
+            ):
+                continue
+            raise
+
+    raise RuntimeError(
+        f"No active Groq Vision model succeeded for your API key. Last error: {last_err}"
+    )
 
 
-def cleanup_stale_sessions(base_dir: str = DB_DIR, max_age_hours: float = 6.0, exclude_dir: str | None = None):
+def cleanup_stale_sessions(
+    base_dir: str = DB_DIR, max_age_hours: float = 6.0, exclude_dir: str | None = None
+):
     """Deletes abandoned session folders older than max_age_hours to keep cloud storage clean."""
     base_path = Path(base_dir)
     if not base_path.exists():
@@ -141,7 +221,9 @@ def save_manifest(manifest: dict, db_dir: str = DB_DIR):
     _manifest_path(db_dir).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def _extract_vision_from_pdf(pdf_path: str, source_name: str, file_hash: str) -> list[Document]:
+def _extract_vision_from_pdf(
+    pdf_path: str, source_name: str, file_hash: str
+) -> list[Document]:
     """Renders scanned/image-only PDF pages and analyzes them with Groq Vision."""
     import fitz
 
@@ -306,7 +388,9 @@ def hybrid_retrieve(
     if selected_file and selected_file != "All Documents":
         where_filter = {"source_file": selected_file}
     else:
-        active_files = list({info["source_file"] for info in load_manifest(db_dir=db_dir).values()})
+        active_files = list(
+            {info["source_file"] for info in load_manifest(db_dir=db_dir).values()}
+        )
         if len(active_files) == 1:
             where_filter = {"source_file": active_files[0]}
         elif len(active_files) > 1:
@@ -329,7 +413,11 @@ def hybrid_retrieve(
     rrf_k = 60
 
     for rank, doc in enumerate(dense_docs):
-        key = (doc.metadata.get("source_file"), doc.metadata.get("page"), doc.page_content[:80])
+        key = (
+            doc.metadata.get("source_file"),
+            doc.metadata.get("page"),
+            doc.page_content[:80],
+        )
         doc_lookup[key] = doc
         rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1)
 
@@ -337,7 +425,9 @@ def hybrid_retrieve(
         tokenized_corpus = [t.lower().split() for t in all_texts]
         bm25 = BM25Okapi(tokenized_corpus)
         scores = bm25.get_scores(query.lower().split())
-        top_bm25_idx = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[: k * 2]
+        top_bm25_idx = sorted(
+            range(len(scores)), key=lambda i: scores[i], reverse=True
+        )[: k * 2]
 
         for rank, idx in enumerate(top_bm25_idx):
             if scores[idx] <= 0:
@@ -349,7 +439,9 @@ def hybrid_retrieve(
                 doc_lookup[key] = Document(page_content=content, metadata=meta)
             rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1)
 
-    ranked_keys = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:k]
+    ranked_keys = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[
+        :k
+    ]
     fused_docs = [doc_lookup[key] for key in ranked_keys]
 
     retrieval_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -379,7 +471,9 @@ def stream_question(
     """Streams a grounded tutor response and routes Concise mode to fast gpt-oss-20b."""
     search_query = question
     if chat_history:
-        recent_user_msgs = [m["content"] for m in chat_history if m["role"] == "user"][-1:]
+        recent_user_msgs = [
+            m["content"] for m in chat_history if m["role"] == "user"
+        ][-1:]
         if recent_user_msgs:
             search_query = f"{recent_user_msgs[0]} {question}"
 
@@ -444,13 +538,16 @@ def stream_visual_question(
     db_dir: str = DB_DIR,
 ):
     """Streams an answer by directly inspecting the actual image pixels via Groq Vision + RAG context."""
+    api_key = os.getenv("GROQ_API_KEY") or ""
+    active_vmodel = resolve_active_vision_model(api_key)
+
     retrieved_docs, telemetry = hybrid_retrieve(
         question,
         k=4,
         selected_file=selected_file,
         db_dir=db_dir,
     )
-    telemetry["model_used"] = VISION_MODEL
+    telemetry["model_used"] = active_vmodel
 
     history_text = "None"
     if chat_history:
@@ -465,7 +562,7 @@ def stream_visual_question(
     }.get(depth, "Give a clear, detailed visual explanation.")
 
     text_prompt = (
-        f"You are an expert visual tutor looking directly at the student's uploaded picture(s).\n"
+        f"You are an expert visual tutor looking directly at the student's uploaded study picture(s).\n"
         f"- Describe and explain what is actually visually present in the picture (objects, diagrams, graphs, arrows, colors, layout, equations, and meaning)—never limit yourself to just reading words.\n"
         f"- Style requirement: {style_rules}\n"
         f"- Cite the image filename (e.g., [diagram.png]).\n\n"
@@ -484,8 +581,10 @@ def stream_visual_question(
             }
         )
 
-    vision_llm = get_vision_llm()
-    stream = (vision_llm | StrOutputParser()).stream([HumanMessage(content=content_blocks)])
+    vision_llm = get_vision_llm(model_id=active_vmodel)
+    stream = (vision_llm | StrOutputParser()).stream(
+        [HumanMessage(content=content_blocks)]
+    )
     return stream, retrieved_docs, telemetry
 
 
@@ -547,9 +646,13 @@ def generate_study_deck(
         "back" (clear definition or answer with citation, e.g., [File.pdf, Page 1]).
         """
 
-    prompt = ChatPromptTemplate.from_template("{instruction}\n\nCourse Context:\n{context}")
+    prompt = ChatPromptTemplate.from_template(
+        "{instruction}\n\nCourse Context:\n{context}"
+    )
     chain = prompt | get_llm(temperature=0.1, fast=True) | StrOutputParser()
-    raw = chain.invoke({"instruction": instruction, "context": _format_context(docs)}).strip()
+    raw = chain.invoke(
+        {"instruction": instruction, "context": _format_context(docs)}
+    ).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     return json.loads(raw)
@@ -575,9 +678,13 @@ def generate_study_roadmap(
     "schedule" (list of objects, each with "day" (string), "focus" (string), "tasks" (list of 2-3 actionable tasks with citations)).
     """
 
-    prompt = ChatPromptTemplate.from_template("{instruction}\n\nCourse Context:\n{context}")
+    prompt = ChatPromptTemplate.from_template(
+        "{instruction}\n\nCourse Context:\n{context}"
+    )
     chain = prompt | get_llm(temperature=0.15, fast=False) | StrOutputParser()
-    raw = chain.invoke({"instruction": instruction, "context": _format_context(docs)}).strip()
+    raw = chain.invoke(
+        {"instruction": instruction, "context": _format_context(docs)}
+    ).strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     return json.loads(raw)

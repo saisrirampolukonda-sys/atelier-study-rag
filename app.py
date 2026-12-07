@@ -118,33 +118,13 @@ header[data-testid="stHeader"] {
     border-bottom: 1px solid rgba(128, 128, 128, 0.1);
 }
 
-.flashcard-surface {
-    border: 1px solid rgba(128, 128, 128, 0.2);
-    border-radius: 16px;
-    padding: 3rem 2.5rem;
-    min-height: 230px;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    text-align: center;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.04);
-    margin: 1rem 0 1.25rem 0;
-}
-
 .flashcard-tag {
     font-family: 'JetBrains Mono', monospace;
     font-size: 0.72rem;
     text-transform: uppercase;
     letter-spacing: 0.1em;
     opacity: 0.5;
-    margin-bottom: 0.9rem;
-}
-
-.flashcard-body {
-    font-size: 1.16rem;
-    line-height: 1.6;
-    font-weight: 500;
+    margin-bottom: 0.5rem;
 }
 
 .roadmap-card {
@@ -489,9 +469,9 @@ with tab_chat:
         st.markdown('<div class="section-label">Suggested Starting Points</div>', unsafe_allow_html=True)
         q_cols = st.columns(3)
         quick_prompts = [
-            "Outline the core themes and structure of these notes.",
-            "Extract key definitions, formulas, and rules.",
-            "Break down the most complex topic step by step.",
+            "Give me a complete narrative walkthrough of these notes.",
+            "Explain the core mathematical equations and derivations step by step.",
+            "Highlight key exam takeaways, edge cases, and common pitfalls.",
         ]
         for idx, qp in enumerate(quick_prompts):
             if q_cols[idx].button(qp, use_container_width=True):
@@ -811,15 +791,13 @@ def render_flashcards_fragment():
         side_label = "Definition / Answer" if st.session_state.show_back else "Concept / Prompt"
         card_text = card["back"] if st.session_state.show_back else card["front"]
 
-        st.markdown(
-            f"""
-        <div class="flashcard-surface">
-            <div class="flashcard-tag">Card {idx + 1} of {len(cards)} &nbsp;·&nbsp; {side_label}</div>
-            <div class="flashcard-body">{card_text}</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        # Native container allows Streamlit to properly render $...$ LaTeX math on cards
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="flashcard-tag">Card {idx + 1} of {len(cards)} &nbsp;·&nbsp; {side_label}</div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(f"#### {card_text}")
 
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -872,17 +850,28 @@ with tab_eval:
                 )
 
                 if entry["eval"] is None:
-                    if st.button("Run Faithfulness Audit (LLM-as-a-Judge)", key=f"eval_btn_{real_idx}"):
+                    if st.button(
+                        "Run Faithfulness Audit (LLM-as-a-Judge)",
+                        key=f"eval_btn_{real_idx}",
+                    ):
                         with st.spinner("Auditing claims against retrieved passages..."):
-                            st.session_state.telemetry_logs[real_idx]["eval"] = evaluate_faithfulness(
-                                entry["query"],
-                                entry["answer"],
-                                entry["sources"],
+                            st.session_state.telemetry_logs[real_idx]["eval"] = (
+                                evaluate_faithfulness(
+                                    entry["query"],
+                                    entry["answer"],
+                                    entry["sources"],
+                                )
                             )
                             st.rerun()
                 else:
                     ev = entry["eval"]
-                    st.success(
-                        f"**Groundedness Score: {ev['faithfulness_score']}/5** · "
-                        f"Unsupported Claims: **{ev['unsupported_claims']}** — {ev['verdict']}"
-                    )
+                    e_col1, e_col2 = st.columns([1, 3])
+                    with e_col1:
+                        st.metric(
+                            "Faithfulness",
+                            f"{ev.get('faithfulness_score', 0)} / 5",
+                            delta=f"{ev.get('unsupported_claims', 0)} unsupported",
+                            delta_color="inverse",
+                        )
+                    with e_col2:
+                        st.info(ev.get("verdict", "Audit complete."))

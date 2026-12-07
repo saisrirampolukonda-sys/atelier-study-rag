@@ -346,4 +346,4 @@ with st.sidebar:
         label_visibility="collapsed"
     ) or "Balanced"
 
-    st.markdown('<div class="section-label">Workspace</div>', unsafe_allow_
+  st.markdown('<div class="section-label">Workspace</div>', unsafe_allow_html=True)

@@ -2,6 +2,7 @@ import os
 import json
 import time
 import hashlib
+import threading
 from pathlib import Path
 from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
@@ -18,18 +19,20 @@ from rank_bm25 import BM25Okapi
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 
 DB_DIR = "./chroma_study_db"
-MANIFEST_PATH = Path(DB_DIR) / "manifest.json"
 MODEL_NAME = "openai/gpt-oss-120b"
 
 _CACHED_ONNX_EF = None
+_ONNX_LOCK = threading.Lock()
 
 
 class LocalMiniLMEmbeddings(Embeddings):
-    """Local 384-dim ONNX MiniLM-L6-v2 embeddings for zero-latency, offline vectorization."""
+    """Thread-safe shared 384-dim ONNX MiniLM-L6-v2 embeddings across concurrent sessions."""
     def __init__(self):
         global _CACHED_ONNX_EF
         if _CACHED_ONNX_EF is None:
-            _CACHED_ONNX_EF = ONNXMiniLM_L6_V2()
+            with _ONNX_LOCK:
+                if _CACHED_ONNX_EF is None:
+                    _CACHED_ONNX_EF = ONNXMiniLM_L6_V2()
         self.ef = _CACHED_ONNX_EF
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -46,11 +49,12 @@ def get_embeddings():
 def get_llm(temperature: float = 0.2):
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise ValueError("GROQ_API_KEY is missing from your .env file!")
+        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets or .env!")
     return ChatGroq(
         model=MODEL_NAME,
         temperature=temperature,
         api_key=api_key,
+        max_retries=3,
     )
 
 
@@ -58,22 +62,32 @@ def _compute_file_hash(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()[:16]
 
 
-def load_manifest() -> dict:
-    if MANIFEST_PATH.exists():
-        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+def _manifest_path(db_dir: str) -> Path:
+    return Path(db_dir) / "manifest.json"
+
+
+def load_manifest(db_dir: str = DB_DIR) -> dict:
+    path = _manifest_path(db_dir)
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
     return {}
 
 
-def save_manifest(manifest: dict):
-    Path(DB_DIR).mkdir(parents=True, exist_ok=True)
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+def save_manifest(manifest: dict, db_dir: str = DB_DIR):
+    Path(db_dir).mkdir(parents=True, exist_ok=True)
+    _manifest_path(db_dir).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def ingest_pdf(pdf_path: str, file_bytes: bytes, source_name: str = "notes.pdf") -> dict:
-    """Ingests PDF with SHA-256 deduplication, 512-token chunking, and metadata tagging."""
+def ingest_pdf(
+    pdf_path: str,
+    file_bytes: bytes,
+    source_name: str = "notes.pdf",
+    db_dir: str = DB_DIR,
+) -> dict:
+    """Ingests PDF into an isolated session directory with SHA-256 deduplication."""
     t0 = time.perf_counter()
     file_hash = _compute_file_hash(file_bytes)
-    manifest = load_manifest()
+    manifest = load_manifest(db_dir=db_dir)
 
     if file_hash in manifest:
         return {
@@ -97,10 +111,11 @@ def ingest_pdf(pdf_path: str, file_bytes: bytes, source_name: str = "notes.pdf")
     )
     chunks = splitter.split_documents(docs)
 
+    Path(db_dir).mkdir(parents=True, exist_ok=True)
     Chroma.from_documents(
         documents=chunks,
         embedding=get_embeddings(),
-        persist_directory=DB_DIR
+        persist_directory=db_dir
     )
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -110,7 +125,7 @@ def ingest_pdf(pdf_path: str, file_bytes: bytes, source_name: str = "notes.pdf")
         "chunks": len(chunks),
         "latency_ms": latency_ms,
     }
-    save_manifest(manifest)
+    save_manifest(manifest, db_dir=db_dir)
 
     return {
         "status": "indexed",
@@ -120,14 +135,19 @@ def ingest_pdf(pdf_path: str, file_bytes: bytes, source_name: str = "notes.pdf")
     }
 
 
-def hybrid_retrieve(query: str, k: int = 5, selected_file: str = "All Documents") -> tuple[list, dict]:
+def hybrid_retrieve(
+    query: str,
+    k: int = 5,
+    selected_file: str = "All Documents",
+    db_dir: str = DB_DIR,
+) -> tuple[list, dict]:
     """
     Combines Dense Vector Search (MMR) + Sparse Lexical Search (BM25)
-    using Reciprocal Rank Fusion (RRF), strictly scoped to active manifest files.
+    using Reciprocal Rank Fusion (RRF), strictly scoped to the caller's session db_dir.
     """
     t0 = time.perf_counter()
     vectorstore = Chroma(
-        persist_directory=DB_DIR,
+        persist_directory=db_dir,
         embedding_function=get_embeddings()
     )
 
@@ -137,7 +157,7 @@ def hybrid_retrieve(query: str, k: int = 5, selected_file: str = "All Documents"
     if selected_file and selected_file != "All Documents":
         where_filter = {"source_file": selected_file}
     else:
-        active_files = list({info["source_file"] for info in load_manifest().values()})
+        active_files = list({info["source_file"] for info in load_manifest(db_dir=db_dir).values()})
         if len(active_files) == 1:
             where_filter = {"source_file": active_files[0]}
         elif len(active_files) > 1:
@@ -206,7 +226,8 @@ def stream_question(
     question: str,
     chat_history: list[dict] | None = None,
     selected_file: str = "All Documents",
-    depth: str = "Balanced"
+    depth: str = "Balanced",
+    db_dir: str = DB_DIR,
 ):
     """Streams a grounded tutor response and returns retrieved chunks + retrieval telemetry."""
     search_query = question
@@ -215,7 +236,12 @@ def stream_question(
         if recent_user_msgs:
             search_query = f"{recent_user_msgs[0]} {question}"
 
-    retrieved_docs, telemetry = hybrid_retrieve(search_query, k=5, selected_file=selected_file)
+    retrieved_docs, telemetry = hybrid_retrieve(
+        search_query,
+        k=5,
+        selected_file=selected_file,
+        db_dir=db_dir,
+    )
 
     history_text = "None"
     if chat_history:
@@ -231,10 +257,10 @@ def stream_question(
 
     prompt = ChatPromptTemplate.from_template("""
     You are an expert AI Study Assistant and tutor. Answer strictly using the provided Course Context.
-    - Style requirement: {style}
-    - Always cite the exact document name and page number (e.g., [Document.pdf, Page 1]).
-    - If the student asks for external study resources (like YouTube videos or tutorials), state clearly that external links are not in the PDF, then provide 3-5 exact YouTube search queries based on the key concepts in the Course Context.
-    - If a factual question is not covered in the uploaded materials, state that clearly without guessing.
+- Style requirement: {style}
+- Always cite the exact document name and page number (e.g., [Document.pdf, Page 1]).
+- If the student asks for external study resources (like YouTube videos or tutorials), state clearly that external links are not in the PDF, then provide 3-5 exact YouTube search queries based on the key concepts in the Course Context.
+- If a factual question is not covered in the uploaded materials, state that clearly without guessing.
 
     Recent Conversation:
     {history}
@@ -279,11 +305,17 @@ def evaluate_faithfulness(question: str, answer: str, docs: list) -> dict:
     return json.loads(raw)
 
 
-def generate_study_deck(mode: str = "quiz", selected_file: str = "All Documents", difficulty: str = "Medium") -> list[dict]:
+def generate_study_deck(
+    mode: str = "quiz",
+    selected_file: str = "All Documents",
+    difficulty: str = "Medium",
+    db_dir: str = DB_DIR,
+) -> list[dict]:
     docs, _ = hybrid_retrieve(
         "main concepts, definitions, key topics, formulas, and learning objectives",
         k=7,
-        selected_file=selected_file
+        selected_file=selected_file,
+        db_dir=db_dir,
     )
 
     if mode == "quiz":
@@ -311,11 +343,16 @@ def generate_study_deck(mode: str = "quiz", selected_file: str = "All Documents"
     return json.loads(raw)
 
 
-def generate_study_roadmap(selected_file: str = "All Documents", days: int = 7) -> dict:
+def generate_study_roadmap(
+    selected_file: str = "All Documents",
+    days: int = 7,
+    db_dir: str = DB_DIR,
+) -> dict:
     docs, _ = hybrid_retrieve(
         "syllabus modules, chapters, topics, prerequisites, timeline, and learning outcomes",
         k=7,
-        selected_file=selected_file
+        selected_file=selected_file,
+        db_dir=db_dir,
     )
 
     instruction = f"""
@@ -334,8 +371,18 @@ def generate_study_roadmap(selected_file: str = "All Documents", days: int = 7) 
     return json.loads(raw)
 
 
-def evaluate_feynman_explanation(topic: str, student_explanation: str, selected_file: str = "All Documents") -> dict:
-    docs, _ = hybrid_retrieve(topic, k=6, selected_file=selected_file)
+def evaluate_feynman_explanation(
+    topic: str,
+    student_explanation: str,
+    selected_file: str = "All Documents",
+    db_dir: str = DB_DIR,
+) -> dict:
+    docs, _ = hybrid_retrieve(
+        topic,
+        k=6,
+        selected_file=selected_file,
+        db_dir=db_dir,
+    )
 
     instruction = """
     Grade a student's Feynman-technique explanation of a topic against the Course Context.

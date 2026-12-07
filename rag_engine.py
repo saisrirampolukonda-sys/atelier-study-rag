@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import base64
 import shutil
 import hashlib
 import threading
@@ -13,6 +14,7 @@ from langchain_chroma import Chroma
 from langchain_core.embeddings import Embeddings
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import HumanMessage
 from langchain_core.documents import Document
 from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 from rank_bm25 import BM25Okapi
@@ -22,11 +24,10 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 DB_DIR = "./chroma_study_db"
 REASONING_MODEL = "openai/gpt-oss-120b"
 FAST_MODEL = "openai/gpt-oss-20b"
+VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
 
 _CACHED_ONNX_EF = None
 _ONNX_LOCK = threading.Lock()
-_CACHED_OCR = None
-_OCR_LOCK = threading.Lock()
 
 
 class LocalMiniLMEmbeddings(Embeddings):
@@ -50,16 +51,6 @@ def get_embeddings():
     return LocalMiniLMEmbeddings()
 
 
-def _get_ocr_engine():
-    global _CACHED_OCR
-    if _CACHED_OCR is None:
-        with _OCR_LOCK:
-            if _CACHED_OCR is None:
-                from rapidocr_onnxruntime import RapidOCR
-                _CACHED_OCR = RapidOCR()
-    return _CACHED_OCR
-
-
 def get_llm(temperature: float = 0.2, fast: bool = False):
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
@@ -70,6 +61,44 @@ def get_llm(temperature: float = 0.2, fast: bool = False):
         api_key=api_key,
         max_retries=3,
     )
+
+
+def get_vision_llm():
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is missing from Streamlit Secrets or .env!")
+    return ChatGroq(
+        model=VISION_MODEL,
+        temperature=0.15,
+        api_key=api_key,
+        max_retries=3,
+    )
+
+
+def analyze_image_bytes(image_bytes: bytes, mime_type: str = "image/png", context_hint: str = "") -> str:
+    """Uses Groq Vision (Llama 4 Scout) to deeply explain objects, diagrams, charts, equations, and scenes."""
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    vision_llm = get_vision_llm()
+
+    prompt_text = (
+        "You are an expert visual tutor examining an uploaded picture (diagram, chart, schematic, slide, "
+        "equation, handwritten note, or real-world scene). Describe what is actually in the picture—not just text:\n"
+        "1. **What Is in This Picture:** Identify the main subject, scene, diagram type, or objects shown.\n"
+        "2. **Visual Details, Structure & Flow:** Describe shapes, components, arrows, axes, trends, spatial layout, and how parts interact.\n"
+        "3. **Visible Labels, Text & Equations:** Transcribe any labels, formulas, or annotations accurately.\n"
+        "4. **Concept Explanation & Key Takeaways:** Explain what the image teaches or demonstrates."
+    )
+    if context_hint:
+        prompt_text += f"\nContext hint: {context_hint}"
+
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": prompt_text},
+            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+        ]
+    )
+    response = vision_llm.invoke([message])
+    return response.content.strip()
 
 
 def cleanup_stale_sessions(base_dir: str = DB_DIR, max_age_hours: float = 6.0, exclude_dir: str | None = None):
@@ -112,28 +141,31 @@ def save_manifest(manifest: dict, db_dir: str = DB_DIR):
     _manifest_path(db_dir).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def _extract_ocr_from_pdf(pdf_path: str, source_name: str, file_hash: str) -> list[Document]:
-    """Fallback OCR extraction for scanned/image-only PDF pages."""
+def _extract_vision_from_pdf(pdf_path: str, source_name: str, file_hash: str) -> list[Document]:
+    """Renders scanned/image-only PDF pages and analyzes them with Groq Vision."""
     import fitz
 
-    ocr = _get_ocr_engine()
     docs = []
     pdf_doc = fitz.open(pdf_path)
     try:
-        for page_idx in range(len(pdf_doc)):
+        max_pages = min(len(pdf_doc), 12)
+        for page_idx in range(max_pages):
             page = pdf_doc[page_idx]
-            pix = page.get_pixmap(dpi=150)
+            pix = page.get_pixmap(dpi=130)
             img_bytes = pix.tobytes("png")
-            result, _ = ocr(img_bytes)
-            text = "\n".join(line[1] for line in result) if result else ""
+            analysis = analyze_image_bytes(
+                img_bytes,
+                mime_type="image/png",
+                context_hint=f"Page {page_idx + 1} of document '{source_name}'",
+            )
             docs.append(
                 Document(
-                    page_content=text.strip(),
+                    page_content=analysis,
                     metadata={
                         "source_file": source_name,
                         "file_hash": file_hash,
                         "page": page_idx,
-                        "ocr": True,
+                        "vision": True,
                     },
                 )
             )
@@ -148,7 +180,7 @@ def ingest_study_file(
     source_name: str = "notes.pdf",
     db_dir: str = DB_DIR,
 ) -> dict:
-    """Ingests PDFs (with automatic OCR fallback for scanned pages) or lecture images (.png/.jpg)."""
+    """Ingests PDFs (with Vision fallback for scanned/diagram PDFs) or images (.png/.jpg/.webp)."""
     t0 = time.perf_counter()
     file_hash = _compute_file_hash(file_bytes)
     manifest = load_manifest(db_dir=db_dir)
@@ -159,37 +191,48 @@ def ingest_study_file(
             "pages": manifest[file_hash]["pages"],
             "chunks": manifest[file_hash]["chunks"],
             "latency_ms": 0,
-            "ocr_used": manifest[file_hash].get("ocr_used", False),
+            "vision_used": manifest[file_hash].get("vision_used", False),
+            "vision_summary": manifest[file_hash].get("vision_summary", ""),
         }
 
     ext = Path(source_name).suffix.lower()
-    ocr_used = False
+    vision_used = False
+    vision_summary = ""
 
     if ext in {".png", ".jpg", ".jpeg", ".webp"}:
-        ocr = _get_ocr_engine()
-        result, _ = ocr(file_bytes)
-        text = "\n".join(line[1] for line in result) if result else ""
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }
+        vision_summary = analyze_image_bytes(
+            file_bytes,
+            mime_type=mime_map.get(ext, "image/png"),
+            context_hint=f"Uploaded image file '{source_name}'",
+        )
         docs = [
             Document(
-                page_content=text.strip(),
+                page_content=vision_summary,
                 metadata={
                     "source_file": source_name,
                     "file_hash": file_hash,
                     "page": 0,
-                    "ocr": True,
+                    "vision": True,
                 },
             )
         ]
-        ocr_used = True
+        vision_used = True
     else:
         loader = PyPDFLoader(file_path)
         docs = loader.load()
         total_chars = sum(len(d.page_content.strip()) for d in docs)
 
-        # If scanned PDF has virtually no selectable text, run OCR fallback
         if total_chars < 40:
-            docs = _extract_ocr_from_pdf(file_path, source_name, file_hash)
-            ocr_used = True
+            docs = _extract_vision_from_pdf(file_path, source_name, file_hash)
+            vision_used = True
+            if docs:
+                vision_summary = docs[0].page_content
         else:
             for doc in docs:
                 doc.metadata["source_file"] = source_name
@@ -202,7 +245,8 @@ def ingest_study_file(
             "pages": len(docs),
             "chunks": 0,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "ocr_used": ocr_used,
+            "vision_used": vision_used,
+            "vision_summary": "",
         }
 
     splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
@@ -225,7 +269,8 @@ def ingest_study_file(
         "pages": len(docs),
         "chunks": len(chunks),
         "latency_ms": latency_ms,
-        "ocr_used": ocr_used,
+        "vision_used": vision_used,
+        "vision_summary": vision_summary,
     }
     save_manifest(manifest, db_dir=db_dir)
 
@@ -234,7 +279,8 @@ def ingest_study_file(
         "pages": len(docs),
         "chunks": len(chunks),
         "latency_ms": latency_ms,
-        "ocr_used": ocr_used,
+        "vision_used": vision_used,
+        "vision_summary": vision_summary,
     }
 
 
@@ -386,6 +432,60 @@ def stream_question(
             "question": question,
         }
     )
+    return stream, retrieved_docs, telemetry
+
+
+def stream_visual_question(
+    question: str,
+    image_items: list[dict],
+    chat_history: list[dict] | None = None,
+    selected_file: str = "All Documents",
+    depth: str = "Balanced",
+    db_dir: str = DB_DIR,
+):
+    """Streams an answer by directly inspecting the actual image pixels via Groq Vision + RAG context."""
+    retrieved_docs, telemetry = hybrid_retrieve(
+        question,
+        k=4,
+        selected_file=selected_file,
+        db_dir=db_dir,
+    )
+    telemetry["model_used"] = VISION_MODEL
+
+    history_text = "None"
+    if chat_history:
+        history_text = "\n".join(
+            f"{m['role'].upper()}: {m['content']}" for m in chat_history[-6:]
+        )
+
+    style_rules = {
+        "Concise": "Keep the answer brief, scannable, and bullet-pointed (under 150 words).",
+        "Balanced": "Give a clear, detailed visual explanation describing objects, layout, labels, equations, and meaning.",
+        "Deep Dive": "Provide an exhaustive visual and conceptual breakdown of every element, relationship, and implication shown in the image.",
+    }.get(depth, "Give a clear, detailed visual explanation.")
+
+    text_prompt = (
+        f"You are an expert visual tutor looking directly at the student's uploaded picture(s).\n"
+        f"- Describe and explain what is actually visually present in the picture (objects, diagrams, graphs, arrows, colors, layout, equations, and meaning)—never limit yourself to just reading words.\n"
+        f"- Style requirement: {style_rules}\n"
+        f"- Cite the image filename (e.g., [diagram.png]).\n\n"
+        f"Recent Conversation:\n{history_text}\n\n"
+        f"Indexed Notes Context:\n{_format_context(retrieved_docs)}\n\n"
+        f"Student Question: {question}"
+    )
+
+    content_blocks = [{"type": "text", "text": text_prompt}]
+    for item in image_items[:3]:
+        b64 = base64.b64encode(item["bytes"]).decode("utf-8")
+        content_blocks.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{item['mime']};base64,{b64}"},
+            }
+        )
+
+    vision_llm = get_vision_llm()
+    stream = (vision_llm | StrOutputParser()).stream([HumanMessage(content=content_blocks)])
     return stream, retrieved_docs, telemetry
 
 

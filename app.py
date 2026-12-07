@@ -1,9 +1,11 @@
 import os
 import time
-import shutil
+import uuid
+import inspect
 import tempfile
 from datetime import datetime
 import streamlit as st
+import rag_engine
 from rag_engine import (
     ingest_pdf,
     stream_question,
@@ -177,6 +179,23 @@ for key, val in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = val
 
+# --- PRIVATE PER-USER SESSION DATABASE DIRECTORY ---
+if "session_db_dir" not in st.session_state:
+    st.session_state.session_db_dir = os.path.join(DB_DIR, str(uuid.uuid4()))
+
+active_db_dir = st.session_state.session_db_dir
+os.makedirs(active_db_dir, exist_ok=True)
+rag_engine.DB_DIR = active_db_dir
+
+
+def call_with_session_db(fn, *args, **kwargs):
+    """Safely routes rag_engine calls to the current user's isolated DB folder."""
+    rag_engine.DB_DIR = active_db_dir
+    sig = inspect.signature(fn)
+    if "db_dir" in sig.parameters:
+        kwargs["db_dir"] = active_db_dir
+    return fn(*args, **kwargs)
+
 
 def process_uploaded_pdfs(files):
     with st.spinner("Running SHA-256 check & vectorizing..."):
@@ -186,8 +205,16 @@ def process_uploaded_pdfs(files):
                 tmp.write(file_bytes)
                 tmp_path = tmp.name
 
-            res = ingest_pdf(tmp_path, file_bytes=file_bytes, source_name=uploaded_file.name)
-            os.remove(tmp_path)
+            try:
+                res = call_with_session_db(
+                    ingest_pdf,
+                    tmp_path,
+                    file_bytes=file_bytes,
+                    source_name=uploaded_file.name,
+                )
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
 
             if res["status"] == "duplicate":
                 st.toast(f"Skipped duplicate: {uploaded_file.name}")
@@ -198,30 +225,22 @@ def process_uploaded_pdfs(files):
 
 
 def reset_entire_library():
-    try:
-        import chromadb
-        from chromadb.api.client import SharedSystemClient
-        client = chromadb.PersistentClient(path=DB_DIR)
-        for col in client.list_collections():
-            client.delete_collection(col.name)
-        SharedSystemClient.clear_system_cache()
-    except Exception:
-        pass
-    shutil.rmtree(DB_DIR, ignore_errors=True)
+    """Rotates to a clean session folder without deleting open SQLite handles."""
     next_uploader_key = st.session_state.uploader_key + 1
     for key, val in defaults.items():
         st.session_state[key] = [] if isinstance(val, list) else val
+    st.session_state.session_db_dir = os.path.join(DB_DIR, str(uuid.uuid4()))
     st.session_state.uploader_key = next_uploader_key
     st.rerun()
 
 
-manifest = load_manifest()
+manifest = call_with_session_db(load_manifest)
 indexed_files = {info["source_file"]: info for info in manifest.values()}
 
 # --- SIDEBAR ---
 with st.sidebar:
     st.markdown("### Atelier Study")
-    st.caption("Hybrid RAG (BM25 + ONNX MiniLM) with RRF.")
+    st.caption("Hybrid RAG (BM25 + ONNX MiniLM) with RRF · Private Session")
 
     st.markdown('<div class="section-label">Materials</div>', unsafe_allow_html=True)
     uploaded_files = st.file_uploader(
@@ -278,7 +297,7 @@ with st.sidebar:
             st.session_state.messages = []
             st.rerun()
     with c2:
-        if os.path.exists(DB_DIR) and st.button("Reset Library", use_container_width=True):
+        if indexed_files and st.button("Reset Library", use_container_width=True):
             reset_entire_library()
 
 # --- HEADER ---
@@ -305,7 +324,7 @@ with st.expander("Upload & Manage Study PDFs", expanded=(total_docs == 0)):
         if inline_files and st.button("Index Uploaded PDFs", key="inline_index_btn", use_container_width=True, type="primary"):
             process_uploaded_pdfs(inline_files)
     with u_col2:
-        if os.path.exists(DB_DIR) and st.button("Reset Library", key="inline_reset_btn", use_container_width=True):
+        if indexed_files and st.button("Reset Library", key="inline_reset_btn", use_container_width=True):
             reset_entire_library()
 
     if indexed_files:
@@ -363,7 +382,8 @@ with tab_chat:
 
             with st.chat_message("assistant"):
                 t_gen_start = time.perf_counter()
-                stream, sources, telemetry = stream_question(
+                stream, sources, telemetry = call_with_session_db(
+                    stream_question,
                     active_prompt,
                     chat_history=st.session_state.messages[:-1],
                     selected_file=selected_file,
@@ -409,7 +429,11 @@ with tab_plan:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Mapping concepts and schedule..."):
-                    st.session_state.roadmap = generate_study_roadmap(selected_file=selected_file, days=days)
+                    st.session_state.roadmap = call_with_session_db(
+                        generate_study_roadmap,
+                        selected_file=selected_file,
+                        days=days
+                    )
                     st.rerun()
 
     roadmap = st.session_state.roadmap
@@ -450,8 +474,11 @@ with tab_feynman:
             st.warning("Enter both a topic name and your explanation.")
         else:
             with st.spinner("Comparing your explanation against your notes..."):
-                st.session_state.feynman_result = evaluate_feynman_explanation(
-                    f_topic, f_attempt, selected_file=selected_file
+                st.session_state.feynman_result = call_with_session_db(
+                    evaluate_feynman_explanation,
+                    f_topic,
+                    f_attempt,
+                    selected_file=selected_file
                 )
                 st.rerun()
 
@@ -485,8 +512,11 @@ with tab_quiz:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Drafting questions..."):
-                    st.session_state.quiz_data = generate_study_deck(
-                        "quiz", selected_file=selected_file, difficulty=difficulty
+                    st.session_state.quiz_data = call_with_session_db(
+                        generate_study_deck,
+                        "quiz",
+                        selected_file=selected_file,
+                        difficulty=difficulty
                     )
                     st.session_state.quiz_submitted = False
                     st.rerun()
@@ -532,7 +562,11 @@ with tab_cards:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Creating deck..."):
-                    st.session_state.flashcards = generate_study_deck("flashcards", selected_file=selected_file)
+                    st.session_state.flashcards = call_with_session_db(
+                        generate_study_deck,
+                        "flashcards",
+                        selected_file=selected_file
+                    )
                     st.session_state.card_index = 0
                     st.session_state.show_back = False
                     st.rerun()
@@ -595,8 +629,11 @@ with tab_eval:
                 if entry["eval"] is None:
                     if st.button("Run Faithfulness Audit (LLM-as-a-Judge)", key=f"eval_btn_{real_idx}"):
                         with st.spinner("Auditing claims against retrieved passages..."):
-                            st.session_state.telemetry_logs[real_idx]["eval"] = evaluate_faithfulness(
-                                entry["query"], entry["answer"], entry["sources"]
+                            st.session_state.telemetry_logs[real_idx]["eval"] = call_with_session_db(
+                                evaluate_faithfulness,
+                                entry["query"],
+                                entry["answer"],
+                                entry["sources"]
                             )
                             st.rerun()
                 else:

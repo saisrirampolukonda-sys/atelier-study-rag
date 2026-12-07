@@ -1,19 +1,21 @@
+import io
+import csv
 import os
 import time
 import uuid
-import inspect
 import tempfile
+from pathlib import Path
 from datetime import datetime
 import streamlit as st
-import rag_engine
 from rag_engine import (
-    ingest_pdf,
+    ingest_study_file,
     stream_question,
     evaluate_faithfulness,
     generate_study_deck,
     generate_study_roadmap,
     evaluate_feynman_explanation,
     load_manifest,
+    cleanup_stale_sessions,
     DB_DIR,
 )
 
@@ -36,7 +38,6 @@ html, body, [class*="css"] {
     visibility: hidden;
 }
 
-/* Keep top-left sidebar toggle button clearly visible on dark & mobile screens */
 header[data-testid="stHeader"] {
     background: transparent !important;
 }
@@ -191,7 +192,7 @@ def _create_thread_dict(title: str = "New Chat") -> dict:
     }
 
 
-# --- MULTI-THREAD CHAT HISTORY STATE (PER-USER ISOLATED) ---
+# --- MULTI-THREAD CHAT HISTORY STATE ---
 if "chat_threads" not in st.session_state or not st.session_state.chat_threads:
     first_thread = _create_thread_dict("New Chat")
     st.session_state.chat_threads = {first_thread["id"]: first_thread}
@@ -202,7 +203,6 @@ if st.session_state.active_thread_id not in st.session_state.chat_threads:
 
 
 def start_new_chat():
-    """Creates a new conversation thread while keeping existing threads in history."""
     current = st.session_state.chat_threads[st.session_state.active_thread_id]
     if not current["messages"]:
         return
@@ -227,38 +227,30 @@ def delete_chat_thread(thread_id: str):
         st.session_state.active_thread_id = list(st.session_state.chat_threads.keys())[-1]
 
 
-# --- PRIVATE PER-USER SESSION DATABASE DIRECTORY ---
+# --- PRIVATE PER-USER SESSION DATABASE + AUTO-CLEANUP ---
 if "session_db_dir" not in st.session_state:
     st.session_state.session_db_dir = os.path.join(DB_DIR, str(uuid.uuid4()))
 
 active_db_dir = st.session_state.session_db_dir
 os.makedirs(active_db_dir, exist_ok=True)
-rag_engine.DB_DIR = active_db_dir
+cleanup_stale_sessions(base_dir=DB_DIR, max_age_hours=6.0, exclude_dir=active_db_dir)
 
 
-def call_with_session_db(fn, *args, **kwargs):
-    """Safely routes rag_engine calls to the current user's isolated DB folder."""
-    rag_engine.DB_DIR = active_db_dir
-    sig = inspect.signature(fn)
-    if "db_dir" in sig.parameters:
-        kwargs["db_dir"] = active_db_dir
-    return fn(*args, **kwargs)
-
-
-def process_uploaded_pdfs(files):
-    with st.spinner("Running SHA-256 check & vectorizing..."):
+def process_uploaded_files(files):
+    with st.spinner("Running SHA-256 check, OCR (if scanned), & vectorizing..."):
         for uploaded_file in files:
             file_bytes = uploaded_file.read()
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            suffix = Path(uploaded_file.name).suffix or ".pdf"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(file_bytes)
                 tmp_path = tmp.name
 
             try:
-                res = call_with_session_db(
-                    ingest_pdf,
+                res = ingest_study_file(
                     tmp_path,
                     file_bytes=file_bytes,
                     source_name=uploaded_file.name,
+                    db_dir=active_db_dir,
                 )
             finally:
                 if os.path.exists(tmp_path):
@@ -266,16 +258,18 @@ def process_uploaded_pdfs(files):
 
             if res["status"] == "duplicate":
                 st.toast(f"Skipped duplicate: {uploaded_file.name}")
+            elif res["status"] == "empty":
+                st.warning(f"No readable text found in {uploaded_file.name}.")
             else:
+                ocr_tag = " · OCR" if res.get("ocr_used") else ""
                 st.toast(
-                    f"Indexed {uploaded_file.name} ({res['chunks']} chunks in {res['latency_ms']} ms)"
+                    f"Indexed {uploaded_file.name} ({res['chunks']} chunks{ocr_tag} in {res['latency_ms']} ms)"
                 )
         st.session_state.uploader_key += 1
         st.rerun()
 
 
 def reset_entire_library():
-    """Rotates to a clean session folder and resets chat threads without deleting open SQLite handles."""
     next_uploader_key = st.session_state.uploader_key + 1
     for key, val in defaults.items():
         st.session_state[key] = [] if isinstance(val, list) else val
@@ -287,7 +281,7 @@ def reset_entire_library():
     st.rerun()
 
 
-manifest = call_with_session_db(load_manifest)
+manifest = load_manifest(db_dir=active_db_dir)
 indexed_files = {info["source_file"]: info for info in manifest.values()}
 active_thread = st.session_state.chat_threads[st.session_state.active_thread_id]
 active_messages = active_thread["messages"]
@@ -295,7 +289,7 @@ active_messages = active_thread["messages"]
 # --- SIDEBAR ---
 with st.sidebar:
     st.markdown("### Atelier Study")
-    st.caption("Hybrid RAG (BM25 + ONNX MiniLM) with RRF · Private Session")
+    st.caption("Hybrid RAG (BM25 + ONNX MiniLM) · Private Session")
 
     st.markdown('<div class="section-label">Conversations</div>', unsafe_allow_html=True)
     if st.button("+ New Chat", key="sidebar_new_chat", use_container_width=True, type="primary"):
@@ -320,19 +314,19 @@ with st.sidebar:
 
     st.markdown('<div class="section-label">Materials</div>', unsafe_allow_html=True)
     uploaded_files = st.file_uploader(
-        "Drop PDFs here",
-        type=["pdf"],
+        "Drop PDFs or Lecture Photos",
+        type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
         label_visibility="collapsed",
         key=f"pdf_uploader_{st.session_state.uploader_key}",
     )
 
-    if uploaded_files and st.button("Index Selected PDFs", use_container_width=True, type="primary"):
-        process_uploaded_pdfs(uploaded_files)
+    if uploaded_files and st.button("Index Selected Files", use_container_width=True, type="primary"):
+        process_uploaded_files(uploaded_files)
 
     if indexed_files:
         pills_html = "".join(
-            f'<span class="doc-pill">{name} ({info["pages"]}p)</span>'
+            f'<span class="doc-pill">{name} ({info["pages"]}p{"·OCR" if info.get("ocr_used") else ""})</span>'
             for name, info in indexed_files.items()
         )
         st.markdown(pills_html, unsafe_allow_html=True)
@@ -391,23 +385,23 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- INLINE UPLOAD BAR (VISIBLE ON MOBILE & ALL VIEWPORTS) ---
-with st.expander("Upload & Manage Study PDFs", expanded=(total_docs == 0)):
+# --- INLINE UPLOAD BAR (PDFs + SCANNED NOTES + PHOTOS) ---
+with st.expander("Upload & Manage Study PDFs / Lecture Photos", expanded=(total_docs == 0)):
     inline_files = st.file_uploader(
-        "Upload PDF lecture notes or textbooks",
-        type=["pdf"],
+        "Upload PDF lecture notes, scanned pages, or whiteboard photos",
+        type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
         key=f"inline_pdf_uploader_{st.session_state.uploader_key}",
     )
     u_col1, u_col2 = st.columns([3, 1])
     with u_col1:
         if inline_files and st.button(
-            "Index Uploaded PDFs",
+            "Index Uploaded Files",
             key="inline_index_btn",
             use_container_width=True,
             type="primary",
         ):
-            process_uploaded_pdfs(inline_files)
+            process_uploaded_files(inline_files)
     with u_col2:
         if indexed_files and st.button(
             "Reset Library",
@@ -418,7 +412,7 @@ with st.expander("Upload & Manage Study PDFs", expanded=(total_docs == 0)):
 
     if indexed_files:
         pills_html = "".join(
-            f'<span class="doc-pill">{name} ({info["pages"]}p)</span>'
+            f'<span class="doc-pill">{name} ({info["pages"]}p{"·OCR" if info.get("ocr_used") else ""})</span>'
             for name, info in indexed_files.items()
         )
         st.markdown(pills_html, unsafe_allow_html=True)
@@ -489,7 +483,7 @@ with tab_chat:
 
     if active_prompt:
         if not indexed_files:
-            st.info("Upload and index a PDF in the box above to begin.")
+            st.info("Upload and index a PDF or photo in the box above to begin.")
         else:
             if not active_messages:
                 short_title = active_prompt.strip().replace("\n", " ")
@@ -503,12 +497,12 @@ with tab_chat:
 
             with st.chat_message("assistant"):
                 t_gen_start = time.perf_counter()
-                stream, sources, telemetry = call_with_session_db(
-                    stream_question,
+                stream, sources, telemetry = stream_question(
                     active_prompt,
                     chat_history=active_messages[:-1],
                     selected_file=selected_file,
                     depth=depth,
+                    db_dir=active_db_dir,
                 )
                 full_answer = st.write_stream(stream)
                 gen_ms = round((time.perf_counter() - t_gen_start) * 1000, 1)
@@ -521,6 +515,7 @@ with tab_chat:
                         "retrieval_ms": telemetry["retrieval_ms"],
                         "generation_ms": gen_ms,
                         "corpus_chunks": telemetry["corpus_chunks"],
+                        "model_used": telemetry.get("model_used", ""),
                         "eval": None,
                     }
                 )
@@ -561,15 +556,31 @@ with tab_plan:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Mapping concepts and schedule..."):
-                    st.session_state.roadmap = call_with_session_db(
-                        generate_study_roadmap,
+                    st.session_state.roadmap = generate_study_roadmap(
                         selected_file=selected_file,
                         days=days,
+                        db_dir=active_db_dir,
                     )
                     st.rerun()
 
     roadmap = st.session_state.roadmap
     if roadmap:
+        plan_lines = [f"# {roadmap.get('title', 'Course Study Plan')}\n"]
+        if roadmap.get("mermaid"):
+            plan_lines.append(f"```mermaid\n{roadmap['mermaid']}\n```\n")
+        for item in roadmap.get("schedule", []):
+            plan_lines.append(f"## {item.get('day', '')} — {item.get('focus', '')}")
+            for t in item.get("tasks", []):
+                plan_lines.append(f"- {t}")
+            plan_lines.append("")
+
+        st.download_button(
+            label="Export Study Plan (.md)",
+            data="\n".join(plan_lines),
+            file_name="study_roadmap.md",
+            mime="text/markdown",
+        )
+
         st.markdown(f"##### {roadmap.get('title', 'Course Study Plan')}")
         if roadmap.get("mermaid"):
             with st.expander("Topic Concept Graph", expanded=True):
@@ -614,11 +625,11 @@ with tab_feynman:
             st.warning("Enter both a topic name and your explanation.")
         else:
             with st.spinner("Comparing your explanation against your notes..."):
-                st.session_state.feynman_result = call_with_session_db(
-                    evaluate_feynman_explanation,
+                st.session_state.feynman_result = evaluate_feynman_explanation(
                     f_topic,
                     f_attempt,
                     selected_file=selected_file,
+                    db_dir=active_db_dir,
                 )
                 st.rerun()
 
@@ -638,8 +649,10 @@ with tab_feynman:
         st.markdown("**Refined Model Explanation**")
         st.info(res.get("refined_explanation", ""))
 
-# --- TAB 4: SELF-ASSESSMENT ---
-with tab_quiz:
+
+# --- TAB 4: SELF-ASSESSMENT (ZERO-LAG FRAGMENT) ---
+@st.fragment
+def render_quiz_fragment():
     col_head, col_diff, col_btn = st.columns([2.4, 1.3, 1.3])
     with col_head:
         st.markdown("#### Practice Questions")
@@ -657,14 +670,14 @@ with tab_quiz:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Drafting questions..."):
-                    st.session_state.quiz_data = call_with_session_db(
-                        generate_study_deck,
+                    st.session_state.quiz_data = generate_study_deck(
                         "quiz",
                         selected_file=selected_file,
                         difficulty=difficulty,
+                        db_dir=active_db_dir,
                     )
                     st.session_state.quiz_submitted = False
-                    st.rerun()
+                    st.rerun(scope="fragment")
 
     if st.session_state.quiz_data:
         with st.form("quiz_form"):
@@ -697,8 +710,14 @@ with tab_quiz:
                     )
             st.metric("Score", f"{score} / {len(st.session_state.quiz_data)}")
 
-# --- TAB 5: FLASHCARDS ---
-with tab_cards:
+
+with tab_quiz:
+    render_quiz_fragment()
+
+
+# --- TAB 5: FLASHCARDS (ZERO-LAG FRAGMENT + ANKI CSV EXPORT) ---
+@st.fragment
+def render_flashcards_fragment():
     col_head, col_btn = st.columns([3, 1])
     with col_head:
         st.markdown("#### Concept Cards")
@@ -709,17 +728,30 @@ with tab_cards:
                 st.info("Index a PDF first.")
             else:
                 with st.spinner("Creating deck..."):
-                    st.session_state.flashcards = call_with_session_db(
-                        generate_study_deck,
+                    st.session_state.flashcards = generate_study_deck(
                         "flashcards",
                         selected_file=selected_file,
+                        db_dir=active_db_dir,
                     )
                     st.session_state.card_index = 0
                     st.session_state.show_back = False
-                    st.rerun()
+                    st.rerun(scope="fragment")
 
     cards = st.session_state.flashcards
     if cards:
+        csv_buf = io.StringIO()
+        writer = csv.writer(csv_buf)
+        writer.writerow(["Front", "Back"])
+        for c in cards:
+            writer.writerow([c.get("front", ""), c.get("back", "")])
+
+        st.download_button(
+            label="Export Anki Deck (.csv)",
+            data=csv_buf.getvalue(),
+            file_name="atelier_anki_flashcards.csv",
+            mime="text/csv",
+        )
+
         idx = st.session_state.card_index
         card = cards[idx]
         side_label = "Definition / Answer" if st.session_state.show_back else "Concept / Prompt"
@@ -740,16 +772,20 @@ with tab_cards:
             if st.button("Previous", disabled=(idx == 0), use_container_width=True):
                 st.session_state.card_index -= 1
                 st.session_state.show_back = False
-                st.rerun()
+                st.rerun(scope="fragment")
         with c2:
             if st.button("Flip Card", use_container_width=True, type="primary"):
                 st.session_state.show_back = not st.session_state.show_back
-                st.rerun()
+                st.rerun(scope="fragment")
         with c3:
             if st.button("Next", disabled=(idx == len(cards) - 1), use_container_width=True):
                 st.session_state.card_index += 1
                 st.session_state.show_back = False
-                st.rerun()
+                st.rerun(scope="fragment")
+
+
+with tab_cards:
+    render_flashcards_fragment()
 
 # --- TAB 6: SYSTEM TELEMETRY & RAG EVALUATION ---
 with tab_eval:
@@ -777,14 +813,15 @@ with tab_eval:
             with st.container(border=True):
                 st.markdown(f"**Query:** {entry['query']}")
                 st.caption(
-                    f"Hybrid RRF Retrieval: `{entry['retrieval_ms']} ms` · Total Response: `{entry['generation_ms']} ms`"
+                    f"Model: `{entry.get('model_used', 'openai/gpt-oss-120b')}` · "
+                    f"Hybrid RRF Retrieval: `{entry['retrieval_ms']} ms` · "
+                    f"Total Response: `{entry['generation_ms']} ms`"
                 )
 
                 if entry["eval"] is None:
                     if st.button("Run Faithfulness Audit (LLM-as-a-Judge)", key=f"eval_btn_{real_idx}"):
                         with st.spinner("Auditing claims against retrieved passages..."):
-                            st.session_state.telemetry_logs[real_idx]["eval"] = call_with_session_db(
-                                evaluate_faithfulness,
+                            st.session_state.telemetry_logs[real_idx]["eval"] = evaluate_faithfulness(
                                 entry["query"],
                                 entry["answer"],
                                 entry["sources"],

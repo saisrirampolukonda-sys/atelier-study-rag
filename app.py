@@ -33,6 +33,18 @@ html, body, [class*="css"] {
     visibility: hidden;
 }
 
+/* Keep top-left sidebar toggle button clearly visible on dark & mobile screens */
+header[data-testid="stHeader"] {
+    background: transparent !important;
+}
+
+[data-testid="stSidebarCollapsedControl"] {
+    background-color: rgba(128, 128, 128, 0.22) !important;
+    border: 1px solid rgba(128, 128, 128, 0.35) !important;
+    border-radius: 8px !important;
+    margin: 6px !important;
+}
+
 .block-container {
     padding-top: 2rem;
     padding-bottom: 4rem;
@@ -57,7 +69,7 @@ html, body, [class*="css"] {
 .workspace-subtitle {
     font-size: 0.9rem;
     opacity: 0.65;
-    margin-bottom: 1.4rem;
+    margin-bottom: 1.1rem;
 }
 
 .section-label {
@@ -165,6 +177,42 @@ for key, val in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = val
 
+
+def process_uploaded_pdfs(files):
+    with st.spinner("Running SHA-256 check & vectorizing..."):
+        for uploaded_file in files:
+            file_bytes = uploaded_file.read()
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+
+            res = ingest_pdf(tmp_path, file_bytes=file_bytes, source_name=uploaded_file.name)
+            os.remove(tmp_path)
+
+            if res["status"] == "duplicate":
+                st.toast(f"Skipped duplicate: {uploaded_file.name}")
+            else:
+                st.toast(f"Indexed {uploaded_file.name} ({res['chunks']} chunks in {res['latency_ms']} ms)")
+        st.session_state.uploader_key += 1
+        st.rerun()
+
+
+def reset_entire_library():
+    try:
+        import chromadb
+        client = chromadb.PersistentClient(path=DB_DIR)
+        for col in client.list_collections():
+            client.delete_collection(col.name)
+    except Exception:
+        pass
+    shutil.rmtree(DB_DIR, ignore_errors=True)
+    next_uploader_key = st.session_state.uploader_key + 1
+    for key, val in defaults.items():
+        st.session_state[key] = [] if isinstance(val, list) else val
+    st.session_state.uploader_key = next_uploader_key
+    st.rerun()
+
+
 manifest = load_manifest()
 indexed_files = {info["source_file"]: info for info in manifest.values()}
 
@@ -183,21 +231,7 @@ with st.sidebar:
     )
 
     if uploaded_files and st.button("Index Selected PDFs", use_container_width=True, type="primary"):
-        with st.spinner("Running SHA-256 check & vectorizing..."):
-            for uploaded_file in uploaded_files:
-                file_bytes = uploaded_file.read()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                    tmp.write(file_bytes)
-                    tmp_path = tmp.name
-
-                res = ingest_pdf(tmp_path, file_bytes=file_bytes, source_name=uploaded_file.name)
-                os.remove(tmp_path)
-
-                if res["status"] == "duplicate":
-                    st.toast(f"Skipped duplicate: {uploaded_file.name}")
-                else:
-                    st.toast(f"Indexed {uploaded_file.name} ({res['chunks']} chunks in {res['latency_ms']} ms)")
-            st.rerun()
+        process_uploaded_pdfs(uploaded_files)
 
     if indexed_files:
         pills_html = "".join(
@@ -243,19 +277,7 @@ with st.sidebar:
             st.rerun()
     with c2:
         if os.path.exists(DB_DIR) and st.button("Reset Library", use_container_width=True):
-            try:
-                import chromadb
-                client = chromadb.PersistentClient(path=DB_DIR)
-                for col in client.list_collections():
-                    client.delete_collection(col.name)
-            except Exception:
-                pass
-            shutil.rmtree(DB_DIR, ignore_errors=True)
-            next_uploader_key = st.session_state.uploader_key + 1
-            for key, val in defaults.items():
-                st.session_state[key] = [] if isinstance(val, list) else val
-            st.session_state.uploader_key = next_uploader_key
-            st.rerun()
+            reset_entire_library()
 
 # --- HEADER ---
 total_docs = len(indexed_files)
@@ -267,6 +289,29 @@ st.markdown(
     f'{total_docs} document(s) &nbsp;·&nbsp; {total_passages} indexed passages &nbsp;·&nbsp; Hybrid RRF</div>',
     unsafe_allow_html=True
 )
+
+# --- INLINE UPLOAD BAR (VISIBLE ON MOBILE & ALL VIEWPORTS) ---
+with st.expander("Upload & Manage Study PDFs", expanded=(total_docs == 0)):
+    inline_files = st.file_uploader(
+        "Upload PDF lecture notes or textbooks",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key=f"inline_pdf_uploader_{st.session_state.uploader_key}"
+    )
+    u_col1, u_col2 = st.columns([3, 1])
+    with u_col1:
+        if inline_files and st.button("Index Uploaded PDFs", key="inline_index_btn", use_container_width=True, type="primary"):
+            process_uploaded_pdfs(inline_files)
+    with u_col2:
+        if os.path.exists(DB_DIR) and st.button("Reset Library", key="inline_reset_btn", use_container_width=True):
+            reset_entire_library()
+
+    if indexed_files:
+        pills_html = "".join(
+            f'<span class="doc-pill">{name} ({info["pages"]}p)</span>'
+            for name, info in indexed_files.items()
+        )
+        st.markdown(pills_html, unsafe_allow_html=True)
 
 tab_chat, tab_plan, tab_feynman, tab_quiz, tab_cards, tab_eval = st.tabs([
     "Dialogue",
@@ -308,7 +353,7 @@ with tab_chat:
 
     if active_prompt:
         if not indexed_files:
-            st.info("Upload and index a PDF in the left sidebar to begin.")
+            st.info("Upload and index a PDF in the box above to begin.")
         else:
             st.session_state.messages.append({"role": "user", "content": active_prompt})
             with st.chat_message("user"):
@@ -359,7 +404,7 @@ with tab_plan:
     with c_right:
         if st.button("Build Roadmap", use_container_width=True, type="primary"):
             if not indexed_files:
-                st.info("Index a PDF in the sidebar first.")
+                st.info("Index a PDF first.")
             else:
                 with st.spinner("Mapping concepts and schedule..."):
                     st.session_state.roadmap = generate_study_roadmap(selected_file=selected_file, days=days)
@@ -398,7 +443,7 @@ with tab_feynman:
 
     if st.button("Evaluate My Explanation", type="primary"):
         if not indexed_files:
-            st.info("Index a PDF in the sidebar first.")
+            st.info("Index a PDF first.")
         elif not f_topic.strip() or not f_attempt.strip():
             st.warning("Enter both a topic name and your explanation.")
         else:
@@ -435,7 +480,7 @@ with tab_quiz:
     with col_btn:
         if st.button("New Question Set", use_container_width=True):
             if not indexed_files:
-                st.info("Index a PDF in the sidebar first.")
+                st.info("Index a PDF first.")
             else:
                 with st.spinner("Drafting questions..."):
                     st.session_state.quiz_data = generate_study_deck(
@@ -482,7 +527,7 @@ with tab_cards:
     with col_btn:
         if st.button("Build Deck", use_container_width=True):
             if not indexed_files:
-                st.info("Index a PDF in the sidebar first.")
+                st.info("Index a PDF first.")
             else:
                 with st.spinner("Creating deck..."):
                     st.session_state.flashcards = generate_study_deck("flashcards", selected_file=selected_file)

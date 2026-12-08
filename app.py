@@ -453,7 +453,7 @@ tab_chat, tab_plan, tab_feynman, tab_quiz, tab_cards, tab_eval = st.tabs(
     [
         "Dialogue",
         "Study Plan",
-        "Feynman Check",
+        "Concept Check",
         "Self-Assessment",
         "Flashcards",
         "System & Eval",
@@ -670,9 +670,9 @@ with tab_plan:
             )
             st.markdown(tasks_md)
 
-# --- TAB 3: FEYNMAN CHECK ---
+# --- TAB 3: CONCEPT CHECK ---
 with tab_feynman:
-    st.markdown("#### Feynman Understanding Check")
+    st.markdown("#### Concept Check")
     st.caption(
         "Explain a concept from your notes in plain language. The tutor grades accuracy and fills in what you missed."
     )

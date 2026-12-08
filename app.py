@@ -1,3 +1,4 @@
+import gc
 import io
 import csv
 import os
@@ -243,7 +244,7 @@ os.makedirs(active_db_dir, exist_ok=True)
 
 if not st.session_state.cleanup_done:
     try:
-        cleanup_stale_sessions(base_dir=DB_DIR, max_age_hours=6.0, exclude_dir=active_db_dir)
+        cleanup_stale_sessions(base_dir=DB_DIR, max_age_hours=2.0, exclude_dir=active_db_dir)
     except Exception:
         pass
     st.session_state.cleanup_done = True
@@ -273,17 +274,39 @@ def _optimize_image_bytes(image_bytes: bytes, ext: str, max_dim: int = 1600) -> 
         return image_bytes, default_mime
 
 
+def _unique_upload_name(raw_name: str, existing_names: set[str]) -> str:
+    """Prevents mobile camera uploads with identical default names (e.g. image.jpg) from colliding."""
+    if raw_name not in existing_names:
+        return raw_name
+    stem = Path(raw_name).stem
+    suffix = Path(raw_name).suffix
+    counter = 2
+    while f"{stem}_{counter}{suffix}" in existing_names:
+        counter += 1
+    return f"{stem}_{counter}{suffix}"
+
+
 def process_uploaded_files(files):
     """Quietly indexes uploaded PDFs and pictures without auto-posting into the chat."""
-    with st.spinner("Checking SHA-256 & indexing..."):
+    current_manifest = load_manifest(db_dir=active_db_dir)
+    existing_names = {info.get("source_file", "") for info in current_manifest.values()}
+
+    with st.spinner("Checking & indexing files..."):
         for uploaded_file in files:
             raw_bytes = uploaded_file.read()
-            suffix = Path(uploaded_file.name).suffix.lower() or ".pdf"
+            if not raw_bytes:
+                st.warning(f"Skipped empty file: {uploaded_file.name}")
+                continue
 
-            if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+            suffix = Path(uploaded_file.name).suffix.lower() or ".pdf"
+            is_image = suffix in {".png", ".jpg", ".jpeg", ".webp"}
+
+            if is_image:
                 file_bytes, img_mime = _optimize_image_bytes(raw_bytes, suffix)
             else:
                 file_bytes, img_mime = raw_bytes, "application/pdf"
+
+            safe_name = _unique_upload_name(uploaded_file.name, existing_names)
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(file_bytes)
@@ -293,33 +316,34 @@ def process_uploaded_files(files):
                 res = ingest_study_file(
                     tmp_path,
                     file_bytes=file_bytes,
-                    source_name=uploaded_file.name,
+                    source_name=safe_name,
                     db_dir=active_db_dir,
                 )
             except Exception as exc:
-                st.error(f"Could not index {uploaded_file.name}: {exc}")
+                st.error(f"Could not read {uploaded_file.name}: {exc}")
                 continue
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
 
-            if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
-                st.session_state.session_images[uploaded_file.name] = {
-                    "name": uploaded_file.name,
-                    "bytes": file_bytes,
-                    "mime": img_mime,
-                }
-
-            if res["status"] == "duplicate":
-                st.toast(f"Skipped duplicate: {uploaded_file.name}")
-            elif res["status"] == "empty":
-                st.warning(f"No readable content found in {uploaded_file.name}.")
+            if res.get("status") == "duplicate":
+                st.toast(f"Already indexed: {uploaded_file.name}")
+            elif res.get("status") == "empty":
+                st.warning(f"No readable text or visual details found in {uploaded_file.name}.")
             else:
+                existing_names.add(safe_name)
+                if is_image:
+                    st.session_state.session_images[safe_name] = {
+                        "name": safe_name,
+                        "bytes": file_bytes,
+                        "mime": img_mime,
+                    }
                 vision_tag = " · Vision" if res.get("vision_used") else ""
                 st.toast(
-                    f"Indexed {uploaded_file.name} ({res['chunks']} chunks{vision_tag} in {res['latency_ms']} ms)"
+                    f"Indexed {safe_name} ({res['chunks']} chunks{vision_tag} in {res['latency_ms']} ms)"
                 )
 
+        gc.collect()
         st.session_state.uploader_key += 1
         st.rerun()
 
@@ -335,6 +359,7 @@ def reset_entire_library():
     st.session_state.session_images = {}
     st.session_state.session_db_dir = os.path.join(DB_DIR, str(uuid.uuid4()))
     st.session_state.uploader_key = next_uploader_key
+    gc.collect()
     st.rerun()
 
 
@@ -636,7 +661,7 @@ with tab_chat:
                     )
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Error generating answer: {exc}")
+                    st.error(f"Could not generate a response right now. Please try again. ({exc})")
 
 # --- TAB 2: STUDY PLAN ---
 with tab_plan:
@@ -657,13 +682,16 @@ with tab_plan:
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
-                with st.spinner("Mapping concepts and schedule..."):
-                    st.session_state.roadmap = generate_study_roadmap(
-                        selected_file=selected_file,
-                        days=days,
-                        db_dir=active_db_dir,
-                    )
-                    st.rerun()
+                try:
+                    with st.spinner("Mapping concepts and schedule..."):
+                        st.session_state.roadmap = generate_study_roadmap(
+                            selected_file=selected_file,
+                            days=days,
+                            db_dir=active_db_dir,
+                        )
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not build study plan right now. Please retry. ({exc})")
 
     roadmap = st.session_state.roadmap
     if roadmap:
@@ -726,14 +754,17 @@ with tab_feynman:
         elif not f_topic.strip() or not f_attempt.strip():
             st.warning("Enter both a topic name and your explanation.")
         else:
-            with st.spinner("Comparing your explanation against your notes..."):
-                st.session_state.feynman_result = evaluate_feynman_explanation(
-                    f_topic,
-                    f_attempt,
-                    selected_file=selected_file,
-                    db_dir=active_db_dir,
-                )
-                st.rerun()
+            try:
+                with st.spinner("Comparing your explanation against your notes..."):
+                    st.session_state.feynman_result = evaluate_feynman_explanation(
+                        f_topic,
+                        f_attempt,
+                        selected_file=selected_file,
+                        db_dir=active_db_dir,
+                    )
+                    st.rerun()
+            except Exception as exc:
+                st.error(f"Could not evaluate explanation right now. Please retry. ({exc})")
 
     res = st.session_state.feynman_result
     if res:
@@ -771,23 +802,26 @@ def render_quiz_fragment():
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
-                with st.spinner("Drafting questions..."):
-                    st.session_state.quiz_data = generate_study_deck(
-                        "quiz",
-                        selected_file=selected_file,
-                        difficulty=difficulty,
-                        db_dir=active_db_dir,
-                    )
-                    st.session_state.quiz_submitted = False
-                    st.rerun(scope="fragment")
+                try:
+                    with st.spinner("Drafting questions..."):
+                        st.session_state.quiz_data = generate_study_deck(
+                            "quiz",
+                            selected_file=selected_file,
+                            difficulty=difficulty,
+                            db_dir=active_db_dir,
+                        )
+                        st.session_state.quiz_submitted = False
+                        st.rerun(scope="fragment")
+                except Exception as exc:
+                    st.error(f"Could not generate questions right now. Please retry. ({exc})")
 
     if st.session_state.quiz_data:
         with st.form("quiz_form"):
             for i, item in enumerate(st.session_state.quiz_data):
-                st.markdown(f"**{i+1}. {item['question']}**")
+                st.markdown(f"**{i+1}. {item.get('question', '')}**")
                 st.radio(
                     f"Question {i+1}",
-                    item["options"],
+                    item.get("options", []),
                     index=None,
                     key=f"quiz_q_{i}",
                     label_visibility="collapsed",
@@ -803,12 +837,12 @@ def render_quiz_fragment():
             st.divider()
             for i, item in enumerate(st.session_state.quiz_data):
                 chosen = st.session_state.get(f"quiz_q_{i}")
-                if chosen == item["answer"]:
+                if chosen == item.get("answer"):
                     score += 1
-                    st.success(f"**{i+1}. Correct** — {item['explanation']}")
+                    st.success(f"**{i+1}. Correct** — {item.get('explanation', '')}")
                 else:
                     st.error(
-                        f"**{i+1}. Correct answer: {item['answer']}** — {item['explanation']}"
+                        f"**{i+1}. Correct answer: {item.get('answer', '')}** — {item.get('explanation', '')}"
                     )
             st.metric("Score", f"{score} / {len(st.session_state.quiz_data)}")
 
@@ -829,15 +863,18 @@ def render_flashcards_fragment():
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
-                with st.spinner("Creating deck..."):
-                    st.session_state.flashcards = generate_study_deck(
-                        "flashcards",
-                        selected_file=selected_file,
-                        db_dir=active_db_dir,
-                    )
-                    st.session_state.card_index = 0
-                    st.session_state.show_back = False
-                    st.rerun(scope="fragment")
+                try:
+                    with st.spinner("Creating deck..."):
+                        st.session_state.flashcards = generate_study_deck(
+                            "flashcards",
+                            selected_file=selected_file,
+                            db_dir=active_db_dir,
+                        )
+                        st.session_state.card_index = 0
+                        st.session_state.show_back = False
+                        st.rerun(scope="fragment")
+                except Exception as exc:
+                    st.error(f"Could not create flashcards right now. Please retry. ({exc})")
 
     cards = st.session_state.flashcards
     if cards:
@@ -854,10 +891,10 @@ def render_flashcards_fragment():
             mime="text/csv",
         )
 
-        idx = st.session_state.card_index
+        idx = min(st.session_state.card_index, len(cards) - 1)
         card = cards[idx]
         side_label = "Definition / Answer" if st.session_state.show_back else "Concept / Prompt"
-        card_text = card["back"] if st.session_state.show_back else card["front"]
+        card_text = card.get("back", "") if st.session_state.show_back else card.get("front", "")
 
         st.markdown(
             f"""
@@ -922,16 +959,19 @@ with tab_eval:
 
                 if entry["eval"] is None:
                     if st.button("Run Faithfulness Audit (LLM-as-a-Judge)", key=f"eval_btn_{real_idx}"):
-                        with st.spinner("Auditing claims against retrieved passages..."):
-                            st.session_state.telemetry_logs[real_idx]["eval"] = evaluate_faithfulness(
-                                entry["query"],
-                                entry["answer"],
-                                entry["sources"],
-                            )
-                            st.rerun()
+                        try:
+                            with st.spinner("Auditing claims against retrieved passages..."):
+                                st.session_state.telemetry_logs[real_idx]["eval"] = evaluate_faithfulness(
+                                    entry["query"],
+                                    entry["answer"],
+                                    entry["sources"],
+                                )
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"Audit temporarily unavailable. Please retry. ({exc})")
                 else:
                     ev = entry["eval"]
                     st.success(
-                        f"**Groundedness Score: {ev['faithfulness_score']}/5** · "
-                        f"Unsupported Claims: **{ev['unsupported_claims']}** — {ev['verdict']}"
+                        f"**Groundedness Score: {ev.get('faithfulness_score', 0)}/5** · "
+                        f"Unsupported Claims: **{ev.get('unsupported_claims', 0)}** — {ev.get('verdict', '')}"
                     )

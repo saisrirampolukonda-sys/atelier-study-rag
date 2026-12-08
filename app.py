@@ -6,6 +6,7 @@ import uuid
 import tempfile
 from pathlib import Path
 from datetime import datetime
+import fitz
 import streamlit as st
 from rag_engine import (
     ingest_study_file,
@@ -210,11 +211,13 @@ def start_new_chat():
     new_thread = _create_thread_dict("New Chat")
     st.session_state.chat_threads[new_thread["id"]] = new_thread
     st.session_state.active_thread_id = new_thread["id"]
+    st.session_state["dialogue_thread_selector"] = new_thread["id"]
 
 
 def switch_chat_thread(thread_id: str):
     if thread_id in st.session_state.chat_threads:
         st.session_state.active_thread_id = thread_id
+        st.session_state["dialogue_thread_selector"] = thread_id
 
 
 def delete_chat_thread(thread_id: str):
@@ -226,6 +229,7 @@ def delete_chat_thread(thread_id: str):
         st.session_state.active_thread_id = fresh["id"]
     elif st.session_state.active_thread_id == thread_id:
         st.session_state.active_thread_id = list(st.session_state.chat_threads.keys())[-1]
+    st.session_state["dialogue_thread_selector"] = st.session_state.active_thread_id
 
 
 if "session_db_dir" not in st.session_state:
@@ -245,12 +249,42 @@ if not st.session_state.cleanup_done:
     st.session_state.cleanup_done = True
 
 
+def _optimize_image_bytes(image_bytes: bytes, ext: str, max_dim: int = 1600) -> tuple[bytes, str]:
+    """Resizes oversized phone camera photos using PyMuPDF so Vision API & RAM stay fast and safe."""
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    default_mime = mime_map.get(ext, "image/png")
+    try:
+        pix = fitz.Pixmap(image_bytes)
+        if max(pix.width, pix.height) <= max_dim and len(image_bytes) <= 2_500_000:
+            return image_bytes, default_mime
+        scale = min(1.0, max_dim / float(max(pix.width, pix.height)))
+        new_w = max(1, int(pix.width * scale))
+        new_h = max(1, int(pix.height * scale))
+        scaled = fitz.Pixmap(pix, new_w, new_h, None)
+        if scaled.alpha:
+            scaled = fitz.Pixmap(fitz.csRGB, scaled)
+        return scaled.tobytes("jpeg", jpg_quality=85), "image/jpeg"
+    except Exception:
+        return image_bytes, default_mime
+
+
 def process_uploaded_files(files):
     """Quietly indexes uploaded PDFs and pictures without auto-posting into the chat."""
     with st.spinner("Checking SHA-256 & indexing..."):
         for uploaded_file in files:
-            file_bytes = uploaded_file.read()
+            raw_bytes = uploaded_file.read()
             suffix = Path(uploaded_file.name).suffix.lower() or ".pdf"
+
+            if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+                file_bytes, img_mime = _optimize_image_bytes(raw_bytes, suffix)
+            else:
+                file_bytes, img_mime = raw_bytes, "application/pdf"
+
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(file_bytes)
                 tmp_path = tmp.name
@@ -270,16 +304,10 @@ def process_uploaded_files(files):
                     os.remove(tmp_path)
 
             if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
-                mime_map = {
-                    ".png": "image/png",
-                    ".jpg": "image/jpeg",
-                    ".jpeg": "image/jpeg",
-                    ".webp": "image/webp",
-                }
                 st.session_state.session_images[uploaded_file.name] = {
                     "name": uploaded_file.name,
                     "bytes": file_bytes,
-                    "mime": mime_map.get(suffix, "image/png"),
+                    "mime": img_mime,
                 }
 
             if res["status"] == "duplicate":
@@ -303,6 +331,7 @@ def reset_entire_library():
     fresh = _create_thread_dict("New Chat")
     st.session_state.chat_threads = {fresh["id"]: fresh}
     st.session_state.active_thread_id = fresh["id"]
+    st.session_state["dialogue_thread_selector"] = fresh["id"]
     st.session_state.session_images = {}
     st.session_state.session_db_dir = os.path.join(DB_DIR, str(uuid.uuid4()))
     st.session_state.uploader_key = next_uploader_key
@@ -320,7 +349,7 @@ with st.sidebar:
     st.caption("Hybrid RAG + Groq Vision · Private Session")
 
     st.markdown('<div class="section-label">Conversations</div>', unsafe_allow_html=True)
-    if st.button("+ New Chat", key="sidebar_new_chat", use_container_width=True, type="primary"):
+    if st.button("+ New Chat", key="sidebar_new_chat", width="stretch", type="primary"):
         start_new_chat()
         st.rerun()
 
@@ -331,7 +360,7 @@ with st.sidebar:
         label = f"{'● ' if is_current else ''}{t_obj['title']} ({t_obj['created_at']})"
         t_col1, t_col2 = st.columns([5, 1])
         with t_col1:
-            if st.button(label, key=f"side_thread_{tid}", use_container_width=True):
+            if st.button(label, key=f"side_thread_{tid}", width="stretch"):
                 switch_chat_thread(tid)
                 st.rerun()
         with t_col2:
@@ -349,7 +378,7 @@ with st.sidebar:
         key=f"pdf_uploader_{st.session_state.uploader_key}",
     )
 
-    if uploaded_files and st.button("Index Selected Files", use_container_width=True, type="primary"):
+    if uploaded_files and st.button("Index Selected Files", width="stretch", type="primary"):
         process_uploaded_files(uploaded_files)
 
     if indexed_files:
@@ -387,17 +416,17 @@ with st.sidebar:
             data="\n".join(report_lines),
             file_name="study_notes.md",
             mime="text/markdown",
-            use_container_width=True,
+            width="stretch",
         )
 
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("Clear Chat", use_container_width=True):
+        if st.button("Clear Chat", width="stretch"):
             active_thread["messages"] = []
             active_thread["title"] = "New Chat"
             st.rerun()
     with c2:
-        if indexed_files and st.button("Reset Library", use_container_width=True):
+        if indexed_files and st.button("Reset Library", width="stretch"):
             reset_entire_library()
 
 # --- HEADER ---
@@ -424,7 +453,7 @@ with st.expander("Upload & Index PDFs, Diagrams, or Pictures", expanded=(total_d
         if inline_files and st.button(
             "Index Uploaded Files",
             key="inline_index_btn",
-            use_container_width=True,
+            width="stretch",
             type="primary",
         ):
             process_uploaded_files(inline_files)
@@ -432,7 +461,7 @@ with st.expander("Upload & Index PDFs, Diagrams, or Pictures", expanded=(total_d
         if indexed_files and st.button(
             "Reset Library",
             key="inline_reset_btn",
-            use_container_width=True,
+            width="stretch",
         ):
             reset_entire_library()
 
@@ -447,7 +476,7 @@ with st.expander("Upload & Index PDFs, Diagrams, or Pictures", expanded=(total_d
         img_cols = st.columns(min(len(st.session_state.session_images), 4))
         for idx, (img_name, img_item) in enumerate(st.session_state.session_images.items()):
             with img_cols[idx % 4]:
-                st.image(img_item["bytes"], caption=img_name, use_container_width=True)
+                st.image(img_item["bytes"], caption=img_name, width="stretch")
 
 tab_chat, tab_plan, tab_feynman, tab_quiz, tab_cards, tab_eval = st.tabs(
     [
@@ -465,11 +494,15 @@ with tab_chat:
     h_col1, h_col2 = st.columns([3.2, 1.3])
     with h_col1:
         ordered_ids = list(reversed(list(st.session_state.chat_threads.keys())))
-        current_idx = ordered_ids.index(st.session_state.active_thread_id)
+        if (
+            "dialogue_thread_selector" not in st.session_state
+            or st.session_state["dialogue_thread_selector"] not in ordered_ids
+        ):
+            st.session_state["dialogue_thread_selector"] = st.session_state.active_thread_id
+
         chosen_tid = st.selectbox(
             "Chat History",
             options=ordered_ids,
-            index=current_idx,
             format_func=lambda tid: (
                 f"{st.session_state.chat_threads[tid]['title']} "
                 f"({len(st.session_state.chat_threads[tid]['messages']) // 2} Q&A · "
@@ -482,7 +515,7 @@ with tab_chat:
             switch_chat_thread(chosen_tid)
             st.rerun()
     with h_col2:
-        if st.button("+ New Chat", key="dialogue_new_chat_btn", use_container_width=True):
+        if st.button("+ New Chat", key="dialogue_new_chat_btn", width="stretch"):
             start_new_chat()
             st.rerun()
 
@@ -502,7 +535,7 @@ with tab_chat:
                 "Break down the most complex topic step by step.",
             ]
         for idx, qp in enumerate(quick_prompts):
-            if q_cols[idx].button(qp, use_container_width=True):
+            if q_cols[idx].button(qp, width="stretch"):
                 st.session_state.pending_prompt = qp
                 st.rerun()
 
@@ -620,7 +653,7 @@ with tab_plan:
             label_visibility="collapsed",
         )
     with c_right:
-        if st.button("Build Roadmap", use_container_width=True, type="primary"):
+        if st.button("Build Roadmap", width="stretch", type="primary"):
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
@@ -734,7 +767,7 @@ def render_quiz_fragment():
             label_visibility="collapsed",
         )
     with col_btn:
-        if st.button("New Question Set", use_container_width=True):
+        if st.button("New Question Set", width="stretch"):
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
@@ -792,7 +825,7 @@ def render_flashcards_fragment():
         st.markdown("#### Concept Cards")
         st.caption("Active recall deck built from key terms and definitions.")
     with col_btn:
-        if st.button("Build Deck", use_container_width=True):
+        if st.button("Build Deck", width="stretch"):
             if not indexed_files:
                 st.info("Index a PDF or image first.")
             else:
@@ -838,16 +871,16 @@ def render_flashcards_fragment():
 
         c1, c2, c3 = st.columns(3)
         with c1:
-            if st.button("Previous", disabled=(idx == 0), use_container_width=True):
+            if st.button("Previous", disabled=(idx == 0), width="stretch"):
                 st.session_state.card_index -= 1
                 st.session_state.show_back = False
                 st.rerun(scope="fragment")
         with c2:
-            if st.button("Flip Card", use_container_width=True, type="primary"):
+            if st.button("Flip Card", width="stretch", type="primary"):
                 st.session_state.show_back = not st.session_state.show_back
                 st.rerun(scope="fragment")
         with c3:
-            if st.button("Next", disabled=(idx == len(cards) - 1), use_container_width=True):
+            if st.button("Next", disabled=(idx == len(cards) - 1), width="stretch"):
                 st.session_state.card_index += 1
                 st.session_state.show_back = False
                 st.rerun(scope="fragment")

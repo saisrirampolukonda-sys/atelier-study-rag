@@ -27,8 +27,9 @@ REASONING_MODEL = "openai/gpt-oss-120b"
 FAST_MODEL = "openai/gpt-oss-20b"
 
 VISION_MODEL_CANDIDATES = [
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "qwen/qwen3.8-27b",
+    "meta-models/muse-spark-open",
+    "qwen/qwen3-vl-32b-instruct",
 ]
 _RESOLVED_VISION_MODEL = None
 _GROQ_VISION_AVAILABLE = None
@@ -72,7 +73,7 @@ def _get_ocr_engine():
 
 
 def _extract_text_via_ocr(image_bytes: bytes) -> str:
-    """Offline OCR extraction fallback when no cloud vision model is active."""
+    """Offline OCR extraction fallback if cloud vision is unavailable."""
     ocr = _get_ocr_engine()
     result, _ = ocr(image_bytes)
     if not result:
@@ -93,7 +94,7 @@ def get_llm(temperature: float = 0.2, fast: bool = False):
 
 
 def resolve_active_vision_model(api_key: str) -> str | None:
-    """Checks Groq's live /models endpoint; returns an active vision model ID or None if none exist."""
+    """Checks Groq's live /models endpoint and selects an active multimodal vision model."""
     global _RESOLVED_VISION_MODEL, _GROQ_VISION_AVAILABLE
     if _GROQ_VISION_AVAILABLE is False:
         return None
@@ -129,7 +130,7 @@ def resolve_active_vision_model(api_key: str) -> str | None:
 
             for mid in available_ids:
                 low = mid.lower()
-                if any(k in low for k in ("llama-4", "vision", "multimodal", "vl")):
+                if any(k in low for k in ("qwen3.8", "qwen3-vl", "muse-spark", "vision", "vl")):
                     _RESOLVED_VISION_MODEL = mid
                     _GROQ_VISION_AVAILABLE = True
                     return mid
@@ -156,9 +157,9 @@ def analyze_image_bytes(
     image_bytes: bytes, mime_type: str = "image/png", context_hint: str = ""
 ) -> str:
     """
-    Analyzes an image or scanned PDF page:
-    1. Uses Groq Vision if an active vision model is available on your Groq API key.
-    2. Automatically falls back to local RapidOCR + gpt-oss-120b structuring if Groq has no vision model.
+    Analyzes an uploaded image or scanned PDF page:
+    1. Uses Groq's active vision model (qwen/qwen3.8-27b) to inspect visual content directly.
+    2. Falls back automatically to RapidOCR + gpt-oss-20b if vision is unavailable or rate-limited.
     """
     global _RESOLVED_VISION_MODEL, _GROQ_VISION_AVAILABLE
     api_key = os.getenv("GROQ_API_KEY")
@@ -169,11 +170,12 @@ def analyze_image_bytes(
     if active_vmodel:
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         prompt_text = (
-            "You are an expert visual tutor examining an uploaded document page or picture. "
-            "Provide a thorough, structured breakdown:\n"
-            "1. **Document / Image Overview:** Identify what this page or picture shows.\n"
-            "2. **All Visible Text, Labels, Numbers & Equations:** Transcribe every detail accurately.\n"
-            "3. **Structure & Key Takeaways:** Explain the layout and important information."
+            "You are an expert visual tutor examining an uploaded picture or document page. "
+            "Describe what is actually in the picture—not just text:\n"
+            "1. **What Is in This Picture:** Identify the main subject, scene, diagram type, or document shown.\n"
+            "2. **Visual Details, Structure & Flow:** Describe components, layout, arrows, axes, trends, or sections.\n"
+            "3. **Visible Labels, Text, Numbers & Equations:** Transcribe all visible details accurately.\n"
+            "4. **Key Takeaways:** Summarize the core information clearly."
         )
         if context_hint:
             prompt_text += f"\nContext hint: {context_hint}"
@@ -193,16 +195,15 @@ def analyze_image_bytes(
                 _RESOLVED_VISION_MODEL = None
                 _GROQ_VISION_AVAILABLE = False
             else:
-                raise
+                pass
 
-    # --- OFFLINE OCR + REASONING LLM FALLBACK (ZERO CRASH) ---
     ocr_text = _extract_text_via_ocr(image_bytes)
     if not ocr_text:
         return ""
 
     struct_prompt = ChatPromptTemplate.from_template(
         "Clean up and organize the following OCR-extracted text from an uploaded document page or image "
-        "into clear, well-structured study/reference notes without inventing any facts.\n"
+        "into clear, well-structured reference notes without inventing any facts.\n"
         "Context: {hint}\n\n"
         "Extracted Text:\n{ocr_text}"
     )
@@ -255,7 +256,7 @@ def save_manifest(manifest: dict, db_dir: str = DB_DIR):
 def _extract_vision_for_pages(
     pdf_path: str, page_indices: list[int], source_name: str, file_hash: str
 ) -> dict[int, Document]:
-    """Renders low-text/scanned PDF pages and extracts content via Vision or OCR fallback."""
+    """Renders low-text/scanned PDF pages and extracts content via Groq Vision or OCR fallback."""
     import fitz
 
     page_map = {}
@@ -575,7 +576,7 @@ def stream_visual_question(
     depth: str = "Balanced",
     db_dir: str = DB_DIR,
 ):
-    """Streams an answer using Groq Vision if active, or falls back seamlessly to RAG + OCR context."""
+    """Streams an answer by inspecting image pixels with Groq Vision (qwen/qwen3.8-27b) + RAG context."""
     api_key = os.getenv("GROQ_API_KEY") or ""
     active_vmodel = resolve_active_vision_model(api_key)
 
@@ -609,8 +610,8 @@ def stream_visual_question(
     }.get(depth, "Give a clear, detailed visual explanation.")
 
     text_prompt = (
-        f"You are an expert visual tutor looking directly at the student's uploaded study picture(s).\n"
-        f"- Describe and explain what is actually visually present in the picture.\n"
+        f"You are an expert visual tutor looking directly at the student's uploaded picture(s).\n"
+        f"- Describe and explain what is actually visually present in the picture (objects, diagrams, graphs, arrows, colors, layout, equations, and meaning)—never limit yourself to just reading words.\n"
         f"- Style requirement: {style_rules}\n"
         f"- Cite the image filename (e.g., [diagram.png]).\n\n"
         f"Recent Conversation:\n{history_text}\n\n"

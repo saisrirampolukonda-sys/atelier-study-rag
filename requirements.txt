@@ -9,5 +9,7 @@ onnxruntime>=1.19.0
 rank-bm25>=0.2.2
 pypdf>=5.0.0
 pymupdf>=1.25.0
+opencv-python-headless>=4.10.0
+rapidocr-onnxruntime>=1.4.0
 python-dotenv>=1.0.0
 tiktoken>=0.8.0
